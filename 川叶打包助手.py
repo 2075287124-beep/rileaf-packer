@@ -1,0 +1,1138 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+川叶打包助手 (Chuanye Packer)
+====================================================================
+把「Python(Kivy) 工程 → Android APK」的全流程做成一个窗口：
+
+  · 环境检测    —— 一眼看出缺什么
+  · 一键修复    —— 自动补齐依赖（apt / pip / NDK 镜像）
+  · 一键打包    —— 后台跑 buildozer，实时显示日志
+  · 结果处理    —— 自动把 APK 复制回工作区
+
+在 Windows 上运行（通过 WSL 调用 Linux 打包环境）。
+保留这个文件就能复现整套流程，不用再手工敲命令。
+
+用法：
+    python 川叶打包助手.py
+====================================================================
+"""
+
+import ctypes
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+
+import tkinter as tk
+import tkinter.simpledialog as simpledialog
+from tkinter import ttk, messagebox, filedialog
+
+try:                        # wintypes 只有 Windows 上才有
+    from ctypes import wintypes
+except ImportError:         # pragma: no cover
+    wintypes = None
+
+# ---------------------------------------------------------------------------
+# 常量
+# ---------------------------------------------------------------------------
+WSL_DISTRO = "Ubuntu"
+WSL_BUILD_DIR = "/root/chuanye_build"
+WSL_LOG = "/root/chuanye_build/build.log"
+
+# ---------------------------------------------------------------------------
+# 路径解析
+#   注意：打包成 exe 后 __file__ 指向 PyInstaller 的临时解压目录，
+#        必须用 sys.executable 才能拿到 exe 真正所在的位置。
+# ---------------------------------------------------------------------------
+def _detect_base_dir() -> str:
+    """返回本程序（.py 或 .exe）真正所在的目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _find_script_dir(base: str) -> str:
+    """定位 _wsl_*.sh 所在目录。
+
+    exe 通常放在 dist/ 里，脚本在上一级；也兼容脚本与 exe 同级的情况。
+    """
+    d = base
+    for _ in range(3):
+        if os.path.exists(os.path.join(d, "_wsl_check.sh")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return base
+
+
+def _find_video_project() -> str:
+    """定位「川叶视频模块」工程目录。"""
+    env = os.environ.get("CHUANYE_VIDEO_PROJECT")
+    if env and os.path.isdir(env):
+        return env
+    d = HERE
+    for _ in range(4):
+        cand = os.path.join(d, "川叶视频模块")
+        if os.path.isdir(cand):
+            return cand
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    # 兜底：找不到就退回用户主目录（界面上会提示你点「📂 选择工程」）
+    return os.path.expanduser("~")
+
+
+BASE_DIR = _detect_base_dir()               # exe / 脚本自身所在目录
+HERE = _find_script_dir(BASE_DIR)           # _wsl_*.sh 所在目录
+HOST_BUILD_DIR = _find_video_project()      # 视频 App 工程目录
+APK_OUT = os.path.join(HOST_BUILD_DIR, "APK输出")
+
+# WSL 内可访问的脚本路径（/mnt/d/... 即 Windows 的 D:\...）
+def wsl_path(win_path: str) -> str:
+    """D:\\代码\\x  ->  /mnt/d/代码/x"""
+    p = os.path.abspath(win_path)
+    drive = p[0].lower()
+    rest = p[2:].replace("\\", "/")
+    return f"/mnt/{drive}{rest}"
+
+SCRIPT_FILES = {
+    "check":    "_wsl_check.sh",
+    "setup":    "_wsl_setup.sh",
+    "fix_apt":  "_wsl_fix_apt.sh",
+    "get_ndk":  "_wsl_get_ndk.sh",
+    "build":    "_wsl_build.sh",
+    # 一键搭齐全部环境（apt/pip/SDK/NDK/Gradle/补丁），全走国内镜像
+    "env":      "_wsl_env_all.sh",
+}
+SCRIPTS = {k: wsl_path(os.path.join(HERE, v)) for k, v in SCRIPT_FILES.items()}
+
+BG = "#1e1e2e"
+FG = "#cdd6f4"
+ACCENT = "#89b4fa"
+OK_C = "#a6e3a1"
+BAD_C = "#f38ba8"
+WARN_C = "#f9e2af"
+
+
+# ---------------------------------------------------------------------------
+# 通用工程支持：spec 模板 + 依赖推断 + 散装文件变工程
+# ---------------------------------------------------------------------------
+SPEC_TEMPLATE = """[app]
+title = {title}
+package.name = {pkg}
+package.domain = com.chuanye
+source.dir = .
+source.include_exts = py,png,jpg,jpeg,kv,atlas,ttf,otf,json,txt,csv,wav,ogg,mp3
+main.py = main.py
+version = 0.1
+version.code = 1
+requirements = {reqs}
+android.permissions = INTERNET,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE
+android.arch = arm64-v8a
+android.minapi = 21
+android.api = 34
+android.ndk = 25b
+android.accept_sdk_license = True
+android.skip_update = True
+orientation = portrait
+fullscreen = 0
+log_level = 2
+
+[buildozer]
+pypi_url = https://pypi.tuna.tsinghua.edu.cn/simple/
+log_level = 2
+warn_on_root = 0
+"""
+
+# 第三方 import 名 → python-for-android 里的包名
+# （python3 / kivy 是默认带的，不用写）
+IMPORT_TO_P4A = {
+    "requests": "requests",
+    "bs4": "bs4",
+    "urllib3": "urllib3",
+    "certifi": "certifi",
+    "charset_normalizer": "charset-normalizer",
+    "idna": "idna",
+    "yt_dlp": "yt-dlp",
+    "youtube_dl": "youtube_dl",
+    "PIL": "pillow",
+    "numpy": "numpy",
+    "cv2": "opencv",
+    "flask": "flask",
+    "websocket": "websocket-client",
+    "OpenSSL": "pyopenssl",
+    "cryptography": "cryptography",
+    "lxml": "lxml",
+    "pyjnius": "pyjnius",
+    "android": "android",
+    "plyer": "plyer",
+    "qrcode": "qrcode",
+    "pandas": "pandas",
+    "matplotlib": "matplotlib",
+    "pydub": "pydub",
+    "mutagen": "mutagen",
+}
+
+# 标准库里常见的 —— 扫到就跳过，不用写进 requirements
+STDLIB_HINT = {
+    "os", "sys", "re", "json", "time", "math", "random", "threading",
+    "subprocess", "shutil", "pathlib", "datetime", "urllib", "http",
+    "socket", "hashlib", "base64", "io", "glob", "queue", "traceback",
+    "typing", "collections", "functools", "itertools", "string", "csv",
+    "sqlite3", "zipfile", "tarfile", "tempfile", "webbrowser", "tkinter",
+    "ctypes", "platform", "uuid", "copy", "pickle", "logging", "abc",
+    "dataclasses", "enum", "struct", "binascii", "html", "xml", "email",
+    "ssl", "gzip", "zlib", "argparse", "textwrap", "unicodedata", "ast",
+    "asyncio", "concurrent", "contextlib", "decimal", "fractions",
+    "getpass", "inspect", "ipaddress", "mimetypes", "operator", "pprint",
+    "secrets", "signal", "statistics", "termios", "types", "warnings",
+}
+
+# 本来就在 requirements 里的，import 到也不用重复写
+ALWAYS_INCLUDED = {"kivy", "python3", "kivy_garden"}
+
+
+def safe_pkg_name(title):
+    """把工程名转成合法的 Android package.name（只能小写字母数字下划线）。"""
+    s = re.sub(r"[^a-z0-9_]", "_", (title or "").lower())
+    s = re.sub(r"_+", "_", s).strip("_")
+    if not s or not re.search(r"[a-z]", s):
+        s = "app" + datetime.now().strftime("%m%d%H%M")
+    if s[0].isdigit():
+        s = "app_" + s
+    return s[:30]
+
+
+def scan_requirements(project_dir):
+    """扫工程里的 .py，猜 buildozer 的 requirements。
+
+    只认 IMPORT_TO_P4A 里登记过的包，标准库和未知的统统跳过 ——
+    宁可少写让打包先跑起来，也不要写错名字让 buildozer 直接报错。
+
+    返回 (requirements 字符串, 没识别的 import 列表, 识别到的包列表)
+    """
+    found, unknown = set(), set()
+    for root, dirs, files in os.walk(project_dir):
+        dirs[:] = [d for d in dirs
+                   if d not in ("__pycache__", ".git", "备份", "build",
+                                "dist", "APK输出", ".buildozer")]
+        for fn in files:
+            if not fn.endswith(".py"):
+                continue
+            try:
+                with open(os.path.join(root, fn), encoding="utf-8",
+                          errors="ignore") as f:
+                    src = f.read()
+            except Exception:
+                continue
+            pattern = (r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import"
+                       r"|import\s+([A-Za-z_][\w.]*))")
+            for m in re.finditer(pattern, src, re.M):
+                name = (m.group(1) or m.group(2)).split(".")[0]
+                if name in STDLIB_HINT or name in ALWAYS_INCLUDED:
+                    continue
+                if name in IMPORT_TO_P4A:
+                    found.add(IMPORT_TO_P4A[name])
+                else:
+                    unknown.add(name)
+    reqs = ",".join(["python3", "kivy"] + sorted(found))
+    return reqs, sorted(unknown), sorted(found)
+
+
+def write_spec(proj, title, log=print):
+    """在工程目录里生成 buildozer.spec。"""
+    reqs, unknown, used = scan_requirements(proj)
+    pkg = safe_pkg_name(title)
+    path = os.path.join(proj, "buildozer.spec")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(SPEC_TEMPLATE.format(title=title, pkg=pkg, reqs=reqs))
+    log(f"  已生成 buildozer.spec（package.name = {pkg}）", "ok")
+    log(f"  依赖推断：{reqs}")
+    if used:
+        log(f"    识别到：{', '.join(used)}")
+    if unknown:
+        log(f"    ⚠️ 没认出来的 import：{', '.join(unknown[:8])}", "warn")
+        log("       如果打包时报缺模块，把它们手工加进 spec 的 requirements 即可",
+            "warn")
+    return path
+
+
+def ensure_entry(proj, log=print, ask_entry=None):
+    """确保工程里有入口文件（Kivy 认 main.py）。"""
+    if os.path.exists(os.path.join(proj, "main.py")):
+        return True
+    pys = sorted(f for f in os.listdir(proj)
+                 if f.endswith(".py") and os.path.isfile(os.path.join(proj, f)))
+    if not pys:
+        log("  ⚠️ 工程里一个 .py 都没有 —— Kivy 应用需要入口文件", "err")
+        return False
+    pick = pys[0]
+    if len(pys) > 1 and ask_entry:
+        pick = ask_entry(pys) or pys[0]
+    if pick not in pys:
+        pick = pys[0]
+    shutil.copy2(os.path.join(proj, pick), os.path.join(proj, "main.py"))
+    log(f"  没有 main.py，已把 {pick} 复制一份作为入口", "warn")
+    return True
+
+
+def make_project_from_files(paths, log=print, ask_name=None, ask_entry=None):
+    """把拖进来的东西变成一个能打包的工程。
+
+    · 只拖了一个文件夹   → 直接当工程用；缺 spec 就就地补一个
+    · 拖了散装文件       → 在它们旁边建「<名字>_APK工程」，拷进去，补 spec
+
+    返回新工程目录；失败返回 None。
+    """
+    paths = [os.path.abspath(p) for p in paths if os.path.exists(p)]
+    if not paths:
+        log("  拖进来的东西都不存在？", "err")
+        return None
+    files = [p for p in paths if os.path.isfile(p)]
+    dirs = [p for p in paths if os.path.isdir(p)]
+
+    # ── 情况 1：只拖了一个文件夹 ─────────────────────────────
+    if len(paths) == 1 and dirs:
+        d = dirs[0]
+        log(f"  这是一个文件夹，直接当工程用")
+        if os.path.exists(os.path.join(d, "buildozer.spec")):
+            log("  里面已有 buildozer.spec，保留不动")
+        else:
+            write_spec(d, os.path.basename(d), log)
+        return d if ensure_entry(d, log, ask_entry) else None
+
+    # ── 情况 2：散装文件 → 建工程夹 ──────────────────────────
+    first = files[0] if files else dirs[0]
+    host = os.path.dirname(first)
+    stem = os.path.splitext(os.path.basename(first))[0]
+    name = (ask_name(stem) if ask_name else stem) or stem
+
+    proj = os.path.join(host, f"{name}_APK工程")
+    if os.path.exists(proj):
+        log(f"  ⚠️ 目录已经存在了：{proj}", "warn")
+        log("     换个名字，或者先把旧目录挪走再试", "warn")
+        return None
+
+    os.makedirs(proj)
+    log(f"  新建工程目录：{proj}")
+
+    for p in paths:
+        dst = os.path.join(proj, os.path.basename(p))
+        try:
+            if os.path.isdir(p):
+                shutil.copytree(p, dst)
+            else:
+                shutil.copy2(p, dst)
+            log(f"    + {os.path.basename(p)}")
+        except Exception as e:      # noqa: BLE001
+            log(f"    ✗ {os.path.basename(p)} 复制失败：{e}", "err")
+
+    if not os.path.exists(os.path.join(proj, "buildozer.spec")):
+        write_spec(proj, name, log)
+    return proj if ensure_entry(proj, log, ask_entry) else None
+
+
+# ---------------------------------------------------------------------------
+# 拖拽支持：Win32 的 WM_DROPFILES，纯 ctypes，零依赖
+#   tkinter 自己不带拖放；常见的 tkinterdnd2 要额外装包 + 打包 tcl 库，
+#   这里直接子类化窗口过程，打包成 exe 也不用特殊处理。
+# ---------------------------------------------------------------------------
+WM_DROPFILES = 0x0233
+GWLP_WNDPROC = -4
+
+
+class DropTarget:
+    """让窗口能接收「把文件拖进来」。"""
+
+    def __init__(self, widget, callback):
+        self.callback = callback
+        self.ok = False
+        self.hwnd = 0
+        self._old = None
+        self._new = None        # ⚠️ 必须留引用，被 GC 掉会直接崩
+        if sys.platform != "win32" or wintypes is None:
+            return
+        try:
+            widget.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(widget.winfo_id())
+            if not hwnd:
+                hwnd = widget.winfo_id()
+            self.hwnd = hwnd
+
+            LRESULT = ctypes.c_ssize_t
+            proc_type = ctypes.WINFUNCTYPE(
+                LRESULT, wintypes.HWND, ctypes.c_uint,
+                wintypes.WPARAM, wintypes.LPARAM)
+            self._new = proc_type(self._wndproc)
+
+            user32 = ctypes.windll.user32
+            if hasattr(user32, "SetWindowLongPtrW"):
+                set_long = user32.SetWindowLongPtrW
+            else:                                   # 32 位系统
+                set_long = user32.SetWindowLongW
+            set_long.restype = LRESULT
+            set_long.argtypes = [wintypes.HWND, ctypes.c_int, proc_type]
+            user32.CallWindowProcW.restype = LRESULT
+            user32.CallWindowProcW.argtypes = [
+                LRESULT, wintypes.HWND, ctypes.c_uint,
+                wintypes.WPARAM, wintypes.LPARAM]
+
+            self._old = set_long(hwnd, GWLP_WNDPROC, self._new)
+            ctypes.windll.shell32.DragAcceptFiles(hwnd, True)
+            self.ok = True
+        except Exception:                           # noqa: BLE001
+            self.ok = False
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_DROPFILES:
+            try:
+                paths = self._query(wparam)
+                if paths:
+                    self.callback(paths)
+            except Exception:                       # noqa: BLE001
+                pass
+            finally:
+                try:
+                    ctypes.windll.shell32.DragFinish(wparam)
+                except Exception:                   # noqa: BLE001
+                    pass
+            return 0
+        return ctypes.windll.user32.CallWindowProcW(
+            self._old, hwnd, msg, wparam, lparam)
+
+    @staticmethod
+    def _query(hdrop):
+        shell32 = ctypes.windll.shell32
+        n = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+        out = []
+        for i in range(n):
+            buf = ctypes.create_unicode_buffer(2048)
+            if shell32.DragQueryFileW(hdrop, i, buf, 2048):
+                out.append(buf.value)
+        return out
+
+    def close(self):
+        if self.ok and self._old and self.hwnd:
+            try:
+                user32 = ctypes.windll.user32
+                if hasattr(user32, "SetWindowLongPtrW"):
+                    user32.SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, self._old)
+                else:
+                    user32.SetWindowLongW(self.hwnd, GWLP_WNDPROC, self._old)
+                ctypes.windll.shell32.DragAcceptFiles(self.hwnd, False)
+            except Exception:                       # noqa: BLE001
+                pass
+            self.ok = False
+
+
+# ---------------------------------------------------------------------------
+# WSL 调用封装
+# ---------------------------------------------------------------------------
+def wsl_run(args, timeout=120, capture=True):
+    """在 WSL 里执行命令。args 是列表（避免引号地狱）。"""
+    cmd = ["wsl", "-d", WSL_DISTRO] + args
+    env = dict(os.environ)
+    env["WSL_UTF8"] = "1"
+    try:
+        p = subprocess.run(
+            cmd, capture_output=capture, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace", env=env,
+        )
+        out = (p.stdout or "") + (p.stderr or "")
+        return p.returncode, out
+    except subprocess.TimeoutExpired:
+        return -1, f"⏱ 超时（{timeout}s）"
+    except FileNotFoundError:
+        return -2, "❌ 找不到 wsl.exe —— 请确认已安装 WSL"
+    except Exception as e:
+        return -3, f"❌ {type(e).__name__}: {e}"
+
+
+def wsl_bash(script_wsl_path, *args, timeout=1800):
+    """执行 WSL 内的 bash 脚本（可带参数，脚本里用 $1 $2 取）。"""
+    return wsl_run(["-e", "bash", script_wsl_path, *args], timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# 主窗口
+# ---------------------------------------------------------------------------
+class PackerApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("川叶打包助手 · Chuanye Packer")
+        self.geometry("980x780")
+        self.minsize(860, 640)
+        self.configure(bg=BG)
+
+        self.log_queue = queue.Queue()
+        self.checks = {}          # 检查项 -> 状态标签
+        self.busy = False
+
+        # 当前工程 —— 可以随时切换（默认还是川叶视频模块）
+        self.project_dir = HOST_BUILD_DIR
+        self.apk_out = os.path.join(self.project_dir, "APK输出")
+
+        self._build_ui()
+        self._pump_log()
+
+        # 拖拽（Windows 专用；失败了也不影响别的功能）
+        self.drop = DropTarget(self, self.on_drop)
+
+        self.log("川叶打包助手已启动 🐋")
+        self.log(f"当前工程: {self.project_dir}")
+        self.log(f"WSL 发行版: {WSL_DISTRO}")
+        if self.drop.ok:
+            self.log("✅ 已开启拖拽：把文件 / 文件夹直接拖进窗口就行", "ok")
+        else:
+            self.log("（拖拽不可用，用「📂 选择工程」按钮也一样）", "warn")
+        self.log("提示：先点「检测环境」，缺什么会标红，再点「一键修复」")
+        self.log("")
+
+    # ---------------- UI ----------------
+    def _build_ui(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+
+        # 标题
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=14, pady=(12, 4))
+        tk.Label(head, text="🐋 川叶打包助手", bg=BG, fg=ACCENT,
+                 font=("Microsoft YaHei", 17, "bold")).pack(side="left")
+        tk.Label(head, text="Python(Kivy) → Android APK", bg=BG, fg="#6c7086",
+                 font=("Microsoft YaHei", 10)).pack(side="left", padx=10)
+
+        # ---- 当前工程（可切换 / 可拖拽）----
+        pbox = tk.LabelFrame(self, text=" 当前工程 ", bg=BG, fg=FG,
+                             font=("Microsoft YaHei", 10, "bold"),
+                             bd=1, relief="groove")
+        pbox.pack(fill="x", padx=14, pady=6)
+
+        prow = tk.Frame(pbox, bg=BG)
+        prow.pack(fill="x", padx=10, pady=(8, 2))
+
+        pick_btn = tk.Button(prow, text="📂 选择工程", command=self.on_pick_project,
+                             bg="#313244", fg=WARN_C, bd=0,
+                             font=("Microsoft YaHei", 10, "bold"),
+                             activebackground="#45475a", activeforeground=WARN_C,
+                             padx=10, pady=4, cursor="hand2")
+        pick_btn.pack(side="right", padx=(6, 0))
+
+        self.lbl_proj = tk.Label(prow, text=self.project_dir, bg=BG, fg=ACCENT,
+                                 font=("Consolas", 9), anchor="w", justify="left")
+        self.lbl_proj.pack(side="left", fill="x", expand=True)
+
+        self.lbl_drop = tk.Label(
+            pbox,
+            text="💡 也可以直接把东西拖进窗口：  文件夹 → 当工程用    "
+                 "散装 .py 文件 → 自动在它旁边建「<名字>_APK工程」并补齐 spec",
+            bg=BG, fg="#6c7086", font=("Microsoft YaHei", 8), anchor="w")
+        self.lbl_drop.pack(fill="x", padx=10, pady=(0, 8))
+
+        # ---- 环境检测区 ----
+        env_box = tk.LabelFrame(self, text=" 环境检测 ", bg=BG, fg=FG,
+                                font=("Microsoft YaHei", 10, "bold"),
+                                bd=1, relief="groove")
+        env_box.pack(fill="x", padx=14, pady=6)
+
+        grid = tk.Frame(env_box, bg=BG)
+        grid.pack(fill="x", padx=10, pady=8)
+
+        items = [
+            ("wsl",     "WSL 已安装"),
+            ("distro",  "Ubuntu 发行版"),
+            ("python",  "Python 3"),
+            ("java",    "JDK 17"),
+            ("buildozer", "buildozer"),
+            ("cython",  "cython"),
+            ("aptsrc",  "apt 源正常"),
+            ("deps",    "编译依赖 (cmake/ssl等)"),
+            ("pipsrc",  "pip 免锁 + 镜像"),
+            ("sdk",     "Android SDK"),
+            ("ndk",     "Android NDK"),
+            ("project", "工程文件完整"),
+        ]
+        for i, (key, label) in enumerate(items):
+            r, c = divmod(i, 3)
+            cell = tk.Frame(grid, bg=BG)
+            cell.grid(row=r, column=c, sticky="w", padx=6, pady=2)
+            st = tk.Label(cell, text="○", bg=BG, fg="#6c7086",
+                          font=("Consolas", 11, "bold"), width=2)
+            st.pack(side="left")
+            tk.Label(cell, text=label, bg=BG, fg=FG,
+                     font=("Microsoft YaHei", 9)).pack(side="left")
+            self.checks[key] = st
+
+        # ---- 按钮区 ----
+        btns = tk.Frame(self, bg=BG)
+        btns.pack(fill="x", padx=14, pady=4)
+
+        self.b_check = self._btn(btns, "① 检测环境", self.on_check, ACCENT)
+        self.b_fix = self._btn(btns, "② 一键搭建环境", self.on_fix, WARN_C)
+        self.b_ndk = self._btn(btns, "③ 准备 NDK", self.on_ndk, WARN_C)
+        self.b_build = self._btn(btns, "④ 开始打包", self.on_build, OK_C)
+        self.b_stop = self._btn(btns, "停止", self.on_stop, BAD_C)
+        self.b_apk = self._btn(btns, "取回 APK", self.on_fetch_apk, ACCENT)
+        self.b_open = self._btn(btns, "打开输出目录", self.on_open_out, "#cba6f7")
+
+        # ---- 日志区 ----
+        log_box = tk.LabelFrame(self, text=" 日志 ", bg=BG, fg=FG,
+                                font=("Microsoft YaHei", 10, "bold"),
+                                bd=1, relief="groove")
+        log_box.pack(fill="both", expand=True, padx=14, pady=(6, 12))
+
+        self.log_text = tk.Text(log_box, bg="#11111b", fg=FG, bd=0,
+                                font=("Consolas", 9), wrap="word",
+                                insertbackground=FG)
+        self.log_text.pack(side="left", fill="both", expand=True,
+                           padx=(6, 0), pady=6)
+        sb = tk.Scrollbar(log_box, command=self.log_text.yview)
+        sb.pack(side="right", fill="y", pady=6)
+        self.log_text.configure(yscrollcommand=sb.set)
+
+        self.log_text.tag_configure("err", foreground=BAD_C)
+        self.log_text.tag_configure("ok", foreground=OK_C)
+        self.log_text.tag_configure("warn", foreground=WARN_C)
+
+        # 状态栏
+        self.status = tk.Label(self, text="就绪", bg=BG, fg="#6c7086",
+                               font=("Microsoft YaHei", 9), anchor="w")
+        self.status.pack(fill="x", padx=16, pady=(0, 8))
+
+    def _btn(self, parent, text, cmd, color):
+        b = tk.Button(parent, text=text, command=cmd,
+                      bg="#313244", fg=color, bd=0,
+                      font=("Microsoft YaHei", 10, "bold"),
+                      activebackground="#45475a", activeforeground=color,
+                      padx=12, pady=7, cursor="hand2")
+        b.pack(side="left", padx=3, pady=2)
+        return b
+
+    # ---------------- 日志 ----------------
+    def log(self, msg, tag=None):
+        self.log_queue.put((msg, tag))
+
+    def _pump_log(self):
+        try:
+            while True:
+                msg, tag = self.log_queue.get_nowait()
+                ts = datetime.now().strftime("%H:%M:%S")
+                self.log_text.insert("end", f"[{ts}] {msg}\n", tag)
+                self.log_text.see("end")
+        except queue.Empty:
+            pass
+        self.after(120, self._pump_log)
+
+    def set_status(self, text, color="#6c7086"):
+        self.status.configure(text=text, fg=color)
+
+    def _set_check(self, key, state):
+        """state: ok / bad / warn / run"""
+        lbl = self.checks.get(key)
+        if not lbl:
+            return
+        sym, col = {
+            "ok":   ("✓", OK_C),
+            "bad":  ("✗", BAD_C),
+            "warn": ("!", WARN_C),
+            "run":  ("…", ACCENT),
+            "":     ("○", "#6c7086"),
+        }.get(state, ("○", "#6c7086"))
+        lbl.configure(text=sym, fg=col)
+
+    def _busy(self, on, what=""):
+        self.busy = on
+        state = "disabled" if on else "normal"
+        for b in (self.b_check, self.b_fix, self.b_ndk, self.b_build,
+                  self.b_apk, self.b_open):
+            b.configure(state=state)
+        self.b_stop.configure(state="normal" if on else "disabled")
+        self.set_status(what, ACCENT if on else "#6c7086")
+
+    def _bg(self, fn, *a, **kw):
+        threading.Thread(target=fn, args=a, kwargs=kw, daemon=True).start()
+
+    # =================== 工程切换 / 拖拽 ===================
+    def _set_project(self, path, note=""):
+        """切换当前工程。"""
+        self.project_dir = path
+        self.apk_out = os.path.join(path, "APK输出")
+        self.lbl_proj.configure(text=path)
+        self.log(f"📁 当前工程 → {path} {note}", "ok")
+
+    def on_pick_project(self):
+        d = filedialog.askdirectory(
+            title="选择要打包的工程目录",
+            initialdir=os.path.dirname(self.project_dir) or "D:\\")
+        if d:
+            self._set_project(os.path.abspath(d), "（手动选择）")
+
+    def on_drop(self, paths):
+        """文件被拖进来了 —— 这个回调在主线程，可以安全碰控件。"""
+        self.log("")
+        self.log(f"📥 拖入 {len(paths)} 项：")
+        for p in paths[:6]:
+            self.log("   " + p)
+        if len(paths) > 6:
+            self.log(f"   …还有 {len(paths) - 6} 项")
+        self._bg(self._do_drop, paths)
+
+    def _do_drop(self, paths):
+        self._busy(True, "处理拖入的内容…")
+        try:
+            proj = make_project_from_files(
+                paths, log=self.log,
+                ask_name=self._ask_name, ask_entry=self._ask_entry)
+            if proj:
+                self.after(0, self._set_project, proj, "（拖入）")
+                self.log("")
+                self.log("下一步：「② 一键修复」把工程同步进 WSL →「④ 开始打包」", "ok")
+            else:
+                self.log("  处理中止，没有产出工程", "warn")
+        except Exception as e:              # noqa: BLE001
+            self.log(f"❌ 处理失败：{type(e).__name__}: {e}", "err")
+        self.log("")
+        self._busy(False)
+
+    def _ask_on_main(self, fn):
+        """后台线程里请求主线程弹窗并等结果（tkinter 不能跨线程开窗）。"""
+        box, done = {}, threading.Event()
+
+        def wrapper():
+            try:
+                box["v"] = fn()
+            except Exception:               # noqa: BLE001
+                box["v"] = None
+            finally:
+                done.set()
+
+        self.after(0, wrapper)
+        done.wait()
+        return box.get("v")
+
+    def _ask_name(self, default):
+        return self._ask_on_main(lambda: simpledialog.askstring(
+            "新建工程",
+            "给这个工程起个名字：\n（会在同一目录建一个「<名字>_APK工程」文件夹）",
+            initialvalue=default, parent=self))
+
+    def _ask_entry(self, candidates):
+        return self._ask_on_main(lambda: simpledialog.askstring(
+            "选入口文件",
+            "工程里没有 main.py。\n请输入用哪个 .py 当入口（可选项：\n"
+            + "、".join(candidates) + "）",
+            initialvalue=candidates[0], parent=self))
+
+    # =================== ① 检测环境 ===================
+    def on_check(self):
+        self._bg(self._do_check)
+
+    def _do_check(self):
+        self._busy(True, "检测中…")
+        self.log("──────── 开始环境检测 ────────")
+        for k in self.checks:
+            self.after(0, self._set_check, k, "run")
+
+        # 1) WSL 是否可用
+        rc, out = wsl_run(["-l", "-q"], timeout=30)
+        if rc != 0 or WSL_DISTRO.lower() not in (out or "").lower():
+            self.after(0, self._set_check, "wsl", "bad")
+            self.log(f"❌ WSL 不可用或没有 {WSL_DISTRO} 发行版", "err")
+            self.log(out.strip()[:300], "err")
+            self._busy(False, "WSL 不可用")
+            return
+        self.after(0, self._set_check, "wsl", "ok")
+        self.after(0, self._set_check, "distro", "ok")
+        self.log("✓ WSL + Ubuntu 正常")
+
+        # 2) 基础工具
+        probe = (
+            "echo PY=$(python3 -c 'import sys;print(\"%d.%d\"%sys.version_info[:2])' 2>/dev/null || echo NO);"
+            "echo JAVA=$(java -version 2>&1 | head -1 | grep -oE '[0-9]+' | head -1 || echo NO);"
+            "echo BZ=$(buildozer --version 2>/dev/null | grep -oE '[0-9.]+' || echo NO);"
+            "echo CY=$(cython --version 2>&1 | grep -oE '[0-9.]+' | head -1 || echo NO)"
+        )
+        rc, out = wsl_run(["-e", "bash", "-c", probe], timeout=90)
+        vals = dict(re.findall(r"^([A-Z]+)=(.*)$", out or "", re.M))
+        self.log(f"   Python={vals.get('PY')}  JDK={vals.get('JAVA')}  "
+                 f"buildozer={vals.get('BZ')}  cython={vals.get('CY')}")
+
+        self.after(0, self._set_check, "python",
+                   "ok" if vals.get("PY", "NO") != "NO" else "bad")
+        self.after(0, self._set_check, "java",
+                   "ok" if vals.get("JAVA") == "17" else
+                   ("warn" if vals.get("JAVA") != "NO" else "bad"))
+        self.after(0, self._set_check, "buildozer",
+                   "ok" if vals.get("BZ", "NO") != "NO" else "bad")
+        self.after(0, self._set_check, "cython",
+                   "ok" if vals.get("CY", "NO") != "NO" else "bad")
+
+        # 3) apt 源 / 依赖 / pip
+        probe2 = (
+            "apt-get update -qq >/dev/null 2>&1 && echo APT=ok || echo APT=bad;"
+            "M=0; for p in cmake libssl-dev libffi-dev libncurses-dev ccache; do "
+            "dpkg -l $p 2>/dev/null | grep -q '^ii' || M=$((M+1)); done; echo DEPS=$M;"
+            "grep -q 'break-system-packages' /root/.config/pip/pip.conf 2>/dev/null "
+            "&& echo PIP=ok || echo PIP=bad"
+        )
+        rc, out = wsl_run(["-e", "bash", "-c", probe2], timeout=180)
+        v2 = dict(re.findall(r"^([A-Z]+)=(.*)$", out or "", re.M))
+        apt_ok = v2.get("APT") == "ok"
+        self.after(0, self._set_check, "aptsrc", "ok" if apt_ok else "bad")
+        self.log(("✓" if apt_ok else "✗") + " apt 源 " +
+                 ("正常" if apt_ok else "异常（需要修复）"),
+                 None if apt_ok else "err")
+        try:
+            miss = int(v2.get("DEPS", "99"))
+        except Exception:
+            miss = 99
+        self.after(0, self._set_check, "deps", "ok" if miss == 0 else "bad")
+        self.log(("✓ 编译依赖齐全" if miss == 0 else f"✗ 缺 {miss} 个编译依赖"),
+                 None if miss == 0 else "err")
+        pip_ok = v2.get("PIP") == "ok"
+        self.after(0, self._set_check, "pipsrc", "ok" if pip_ok else "bad")
+        self.log(("✓" if pip_ok else "✗") + " pip 配置 " +
+                 ("正常" if pip_ok else "缺 break-system-packages"), None if pip_ok else "err")
+
+        # 4) SDK / NDK
+        probe3 = (
+            "P=/root/.buildozer/android/platform;"
+            "[ -d $P/android-sdk ] && echo SDK=ok || echo SDK=no;"
+            "ls -d $P/android-ndk-r* 2>/dev/null | head -1 | grep -q ndk "
+            "&& echo NDK=ok || echo NDK=no"
+        )
+        rc, out = wsl_run(["-e", "bash", "-c", probe3], timeout=60)
+        v3 = dict(re.findall(r"^([A-Z]+)=(.*)$", out or "", re.M))
+        sdk_ok = v3.get("SDK") == "ok"
+        ndk_ok = v3.get("NDK") == "ok"
+        self.after(0, self._set_check, "sdk", "ok" if sdk_ok else "warn")
+        self.after(0, self._set_check, "ndk", "ok" if ndk_ok else "warn")
+        self.log(("✓ Android SDK 已就绪" if sdk_ok else "! Android SDK 未下载（打包时会自动下）"),
+                 None if sdk_ok else "warn")
+        self.log(("✓ Android NDK 已就绪" if ndk_ok
+                  else "! Android NDK 未就绪（dl.google.com 国内不通，请点「③ 准备 NDK」）"),
+                 None if ndk_ok else "warn")
+
+        # 5) 工程文件（必需：入口 + 打包配置）
+        need = ["main.py", "buildozer.spec"]
+        miss_files = [f for f in need
+                      if not os.path.exists(os.path.join(self.project_dir, f))]
+        self.after(0, self._set_check, "project", "ok" if not miss_files else "bad")
+        if miss_files:
+            self.log(f"✗ 工程缺文件: {miss_files}", "err")
+        else:
+            extra = [f for f in ("assets/ffmpeg-bundle", "res/xml/file_paths.xml")
+                     if os.path.exists(os.path.join(self.project_dir,
+                                                    f.replace("/", os.sep)))]
+            self.log("✓ 工程文件完整" + (f"（另含 {', '.join(extra)}）" if extra else ""))
+
+        self.log("──────── 检测结束 ────────")
+        self.log("")
+        self._busy(False)
+
+    # =================== ② 一键搭建环境 ===================
+    def on_fix(self):
+        if not messagebox.askyesno(
+                "一键搭建环境",
+                "会自动检查并补齐打包需要的全部环境：\n\n"
+                "  1. apt 源 → 清华镜像 + 编译依赖 + JDK 17\n"
+                "  2. pip 源 → 清华镜像 + buildozer / cython\n"
+                "  3. Android SDK（platform-34 / build-tools 35 / platform-tools）\n"
+                "  4. Android NDK r25b（约 500 MB）\n"
+                "  5. Gradle 8.14.3（约 215 MB）\n"
+                "  6. 打补丁（buildozer 兜底 · gradle 内存 · Maven 镜像）\n\n"
+                "全部走国内镜像，不需要 VPN。\n"
+                "第一次可能要下 1 GB 左右、花十几分钟到半小时。\n"
+                "已经装好的会自动跳过 —— 重复点也安全。\n\n开始吗？"):
+            return
+        self._bg(self._do_fix)
+
+    def _do_fix(self):
+        self._busy(True, "搭建环境中…（首次要下载几百 MB，别关窗口）")
+        self.log("──────── ② 一键搭建环境 ────────")
+        self.log("镜像：清华(apt/pip) + 腾讯(Android SDK / NDK / Gradle)")
+        self.log("")
+
+        rc, out = wsl_bash(SCRIPTS["env"], timeout=7200)
+        for line in (out or "").splitlines():
+            s = line.rstrip()
+            t = s.strip()
+            if not t or set(t) <= {"="}:
+                continue                      # 跳过空行和纯分隔线
+            tag = None
+            if t.startswith("❌"):
+                tag = "err"
+            elif t.startswith("✅"):
+                tag = "ok"
+            elif t.startswith("⚠️"):
+                tag = "warn"
+            self.log(s, tag)
+
+        self.log("")
+        if rc == 0:
+            self.log("✅ 环境搭建脚本跑完", "ok")
+        else:
+            self.log(f"⚠️ 脚本退出码 {rc}，请看上面标 ❌ 的地方", "warn")
+            self.log("   网络问题可以直接再点一次，下好的不会重下", "warn")
+
+        # ---- 把工程同步进 WSL ----
+        self.log("")
+        self.log("[同步工程到 WSL]")
+        self.log(f"   源工程: {self.project_dir}")
+        rc2, out2 = wsl_bash(SCRIPTS["setup"], wsl_path(self.project_dir), timeout=900)
+        for line in (out2 or "").splitlines():
+            s = line.strip()
+            if (s.startswith("✅") or s.startswith("❌") or s.startswith("⚠️")
+                    or s.startswith("源工程") or s.startswith("MISS")):
+                self.log("   " + s)
+        if rc2 == 0:
+            self.log("   ✅ 工程已同步", "ok")
+        else:
+            self.log(f"   ⚠️ 同步脚本退出码 {rc2}", "warn")
+
+        self.log("")
+        self.log("下一步：点「④ 开始打包」🐋", "ok")
+        self.log("")
+        self._busy(False, "环境搭建完成")
+
+    # =================== ③ 准备 NDK ===================
+    def on_ndk(self):
+        self._bg(self._do_ndk)
+
+    def _do_ndk(self):
+        self._busy(True, "下载 NDK…")
+        self.log("──────── 准备 Android NDK ────────")
+        self.log("原因：buildozer 硬编码从 dl.google.com 下载，国内不通。")
+        self.log("改用国内镜像（约 600MB，视网速 5-20 分钟）…")
+        rc, out = wsl_bash(SCRIPTS["get_ndk"], timeout=3600)
+        for line in (out or "").splitlines():
+            if re.search(r"(✅|❌|尝试:|下载完成|已就位|大小|失败|目录大小)", line):
+                self.log("   " + line, "ok" if "✅" in line else None)
+        if rc == 0:
+            self.log("   ✅ NDK 就绪", "ok")
+        else:
+            self.log(f"   ❌ NDK 下载失败（退出码 {rc}）", "err")
+            self.log("   可稍后重试，或手动下载放到 /root/.buildozer/android/platform/")
+        self.log("")
+        self._busy(False, "NDK 处理完成")
+
+    # =================== ④ 开始打包 ===================
+    def on_build(self):
+        if not messagebox.askyesno(
+                "开始打包",
+                "将启动 buildozer 打包（后台运行）。\n\n"
+                "首次构建需要下载组件 + 交叉编译，可能要 1~2 小时。\n"
+                "日志会实时显示在这里。\n\n开始吗？"):
+            return
+        self._bg(self._do_build)
+
+    def _do_build(self):
+        self._busy(True, "打包中…")
+        self.log("──────── 启动打包 ────────")
+
+        # 先清日志
+        wsl_run(["-e", "bash", "-c", f"rm -f {WSL_LOG}"], timeout=30)
+
+        # 后台启动 buildozer（脱离会话，防止我这边断开导致中断）
+        start_cmd = (f"cd {WSL_BUILD_DIR} && "
+                     f"setsid nohup buildozer android debug > {WSL_LOG} 2>&1 < /dev/null & "
+                     f"sleep 6 && pgrep -af 'buildozer android debug' | head -2")
+        rc, out = wsl_run(["-e", "bash", "-c", start_cmd], timeout=120)
+        if "buildozer" not in (out or ""):
+            self.log("❌ 启动失败：", "err")
+            self.log((out or "")[:400], "err")
+            self._busy(False, "启动失败")
+            return
+        self.log("✅ buildozer 已在后台运行", "ok")
+        self.log(f"   日志: {WSL_LOG}")
+        self.log("")
+
+        # 实时跟踪日志
+        seen = 0
+        last = time.time()
+        idle = 0
+        while True:
+            time.sleep(4)
+            rc, out = wsl_run(
+                ["-e", "bash", "-c", f"tail -c 200000 {WSL_LOG} 2>/dev/null | wc -l"],
+                timeout=30)
+            try:
+                total = int((out or "0").strip() or 0)
+            except Exception:
+                total = 0
+
+            if total > seen:
+                rc2, chunk = wsl_run(
+                    ["-e", "bash", "-c",
+                     f"tail -n +{seen + 1} {WSL_LOG} 2>/dev/null | head -200"],
+                    timeout=30)
+                for line in (chunk or "").splitlines():
+                    if not line.strip():
+                        continue
+                    tag = None
+                    if re.search(r"(?i)\b(error|failed|traceback|exception)\b", line):
+                        tag = "err"
+                    elif re.search(r"(?i)(✅|success|buildozer.*succeeded|APK.*built)", line):
+                        tag = "ok"
+                    self.log(line[:300], tag)
+                seen = total
+                idle = 0
+                last = time.time()
+            else:
+                idle += 4
+                if idle >= 60:
+                    self.log("   … 仍在构建（无新输出）")
+                    idle = 0
+
+            # 进程是否还活着
+            rc3, alive = wsl_run(
+                ["-e", "bash", "-c",
+                 "pgrep -f 'buildozer android debug' >/dev/null && echo ALIVE || echo DEAD"],
+                timeout=30)
+            apk_rc, apk_out = wsl_run(
+                ["-e", "bash", "-c", f"ls {WSL_BUILD_DIR}/bin/*.apk 2>/dev/null | head -3"],
+                timeout=30)
+            has_apk = ".apk" in (apk_out or "")
+
+            if has_apk:
+                self.log("")
+                self.log("🎉 打包成功！发现 APK：", "ok")
+                for a in (apk_out or "").splitlines():
+                    self.log("   " + a.strip(), "ok")
+                self.log("   点「取回 APK」复制到工作区", "ok")
+                self.after(0, self._fetch_apk_silent)
+                break
+
+            if "DEAD" in (alive or "") and not has_apk:
+                self.log("")
+                self.log("❌ buildozer 已退出，但没有生成 APK", "err")
+                self.log("   请把上面的错误日志发给小鲸分析", "warn")
+                break
+
+        self.log("")
+        self._busy(False, "打包流程结束")
+
+    def on_stop(self):
+        if not messagebox.askyesno("停止", "确定终止正在进行的构建吗？"):
+            return
+        self._bg(self._do_stop)
+
+    def _do_stop(self):
+        self.log("正在终止构建…", "warn")
+        rc, out = wsl_run(["-e", "bash", "-c",
+                           "pkill -f 'buildozer android debug'; sleep 1; "
+                           "pgrep -f 'buildozer android debug' >/dev/null && echo STILL || echo KILLED"],
+                          timeout=60)
+        self.log("   " + ("已终止" if "KILLED" in (out or "") else "仍有残留进程"), "warn")
+        self._busy(False, "已停止")
+
+    # =================== 取回 APK ===================
+    def on_fetch_apk(self):
+        self._bg(self._fetch_apk_silent)
+
+    def _fetch_apk_silent(self):
+        self.log("──────── 取回 APK ────────")
+        rc, out = wsl_run(["-e", "bash", "-c",
+                           f"ls -1 {WSL_BUILD_DIR}/bin/*.apk 2>/dev/null"],
+                          timeout=60)
+        apks = [l.strip() for l in (out or "").splitlines() if l.strip().endswith(".apk")]
+        if not apks:
+            self.log("   ⚠️ 没找到 APK，请先完成打包", "warn")
+            return
+        os.makedirs(self.apk_out, exist_ok=True)
+        for src in apks:
+            name = os.path.basename(src)
+            dst = os.path.join(self.apk_out, name)
+            self.log(f"   复制 {name} …")
+            rc, _ = wsl_run(["-e", "bash", "-c",
+                             f"cp -f '{src}' '{wsl_path(dst)}'"], timeout=600)
+            if os.path.exists(dst):
+                mb = os.path.getsize(dst) / 1024 / 1024
+                self.log(f"   ✅ {dst}  ({mb:.1f} MB)", "ok")
+            else:
+                self.log(f"   ❌ 复制失败: {name}", "err")
+        self.log(f"   输出目录: {self.apk_out}", "ok")
+        self.log("")
+
+    def on_open_out(self):
+        os.makedirs(self.apk_out, exist_ok=True)
+        try:
+            os.startfile(self.apk_out)      # Windows
+        except Exception:                   # noqa: BLE001
+            self.log(f"请手动打开: {self.apk_out}")
+
+
+# ---------------------------------------------------------------------------
+def selftest():
+    """自检：把解析出来的路径写进 _selftest.txt。
+
+    打包成 --windowed 的 exe 后看不到控制台，所以结果同时写文件。
+
+    用法:
+        python 川叶打包助手.py --selftest
+        dist\\川叶打包助手.exe --selftest
+    """
+    lines = [
+        f"frozen (是否 exe)  : {getattr(sys, 'frozen', False)}",
+        f"BASE_DIR (自身所在) : {BASE_DIR}",
+        f"HERE  (脚本所在)    : {HERE}",
+        f"HOST_BUILD_DIR     : {HOST_BUILD_DIR}",
+        f"APK_OUT            : {APK_OUT}",
+        "",
+        "① 工程文件检查:",
+    ]
+    for rel in ["main.py", "buildozer.spec", "assets/ffmpeg-bundle",
+                "res/xml/file_paths.xml"]:
+        p = os.path.join(HOST_BUILD_DIR, rel.replace("/", os.sep))
+        ok = os.path.exists(p)
+        size = f"{os.path.getsize(p) / 1024 / 1024:.2f} MB" if ok and os.path.isfile(p) else ""
+        lines.append(f"   {'OK  ' if ok else 'MISS'} {rel}  {size}")
+
+    lines += ["", "② WSL 脚本检查:"]
+    for k, fn in SCRIPT_FILES.items():
+        win = os.path.join(HERE, fn)
+        lines.append(f"   {'OK  ' if os.path.exists(win) else 'MISS'} {win}")
+
+    lines += [
+        "",
+        f"③ APK 输出目录存在 : {os.path.isdir(APK_OUT)}",
+        f"④ WSL 发行版       : {WSL_DISTRO}",
+        f"⑤ WSL 工程目录     : {WSL_BUILD_DIR}",
+    ]
+
+    text = "\n".join(lines)
+    out = os.path.join(BASE_DIR, "_selftest.txt")
+    try:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+    except Exception as e:      # noqa: BLE001
+        out = f"(写入失败: {e})"
+    print(text)
+    print(f"\n已写入: {out}")
+
+
+def main():
+    if sys.platform != "win32":
+        print("⚠️ 本工具设计在 Windows 上运行（通过 WSL 打包）")
+        print("   在 Linux/macOS 上请直接使用 buildozer")
+        return
+    app = PackerApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+        sys.exit(0)
+    main()
