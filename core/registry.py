@@ -38,9 +38,9 @@ PACKERS = [
         "label": "Python → Windows EXE",
         "lang": "Python",
         "target": "EXE",
-        "status": "ready",
-        "desc": "用 PyInstaller 打包成本地 exe。"
-                "会同时生成单文件版和目录版，目录版启动更快。",
+        "status": "planned",
+        "desc": "计划用 PyInstaller 打包成本地 exe，同时出单文件版和目录版。"
+                "（还没实现，界面会显示但点不了）",
         "env_note": "只要 Windows + Python",
     },
     {
