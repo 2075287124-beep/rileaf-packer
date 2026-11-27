@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-川叶打包助手 (Chuanye Packer)
+Rileaf 打包 (Rileaf Packer)
 ====================================================================
 把「Python(Kivy) 工程 → Android APK」的全流程做成一个窗口：
 
@@ -14,7 +14,7 @@
 保留这个文件就能复现整套流程，不用再手工敲命令。
 
 用法：
-    python 川叶打包助手.py
+    python 川叶打包助手.py   # 入口文件名暂未改，见 README
 ====================================================================
 """
 
@@ -475,7 +475,7 @@ def wsl_bash(script_wsl_path, *args, timeout=1800):
 class PackerApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("川叶打包助手 · Chuanye Packer")
+        self.title("Rileaf 打包 · Rileaf Packer")
         self.geometry("980x780")
         self.minsize(860, 640)
         self.configure(bg=BG)
@@ -596,6 +596,7 @@ class PackerApp(tk.Tk):
         self.b_stop = self._btn(btns, "停止", self.on_stop, BAD_C)
         self.b_apk = self._btn(btns, "取回 APK", self.on_fetch_apk, ACCENT)
         self.b_open = self._btn(btns, "打开输出目录", self.on_open_out, "#cba6f7")
+        self.b_exe = self._btn(btns, "⑤ 打 Windows EXE", self.on_build_exe, "#89dceb")
 
         # ---- 日志区 ----
         # ---------------- AI 助手 ----------------
@@ -1033,6 +1034,171 @@ class PackerApp(tk.Tk):
             self.set_status("体检完成：%d 个致命问题" % fatal_n, BAD_C)
         else:
             self.set_status("体检完成", OK_C)
+
+    # ---------------- 打包成 Windows EXE（PyInstaller，不走 WSL） ----------------
+    def _find_entry_file(self, proj):
+        """找入口：优先 main.py，其次目录里唯一的 .py"""
+        p = os.path.join(proj, "main.py")
+        if os.path.exists(p):
+            return p
+
+        pys = []
+        try:
+            for f in os.listdir(proj):
+                if not f.endswith(".py") or f.startswith("_"):
+                    continue
+                if os.path.isfile(os.path.join(proj, f)):
+                    pys.append(f)
+        except Exception:
+            return None
+
+        if len(pys) == 1:
+            return os.path.join(proj, pys[0])
+        return None
+
+    def _has_pyinstaller(self):
+        try:
+            import PyInstaller  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    def on_build_exe(self):
+        proj = self.project_dir
+        if not proj or not os.path.isdir(proj):
+            messagebox.showwarning("没有工程", "先选一个工程")
+            return
+        if self.busy:
+            messagebox.showinfo("忙", "有任务在跑，等它结束")
+            return
+
+        entry = self._find_entry_file(proj)
+        if not entry:
+            messagebox.showinfo(
+                "找不到入口",
+                "打 EXE 需要一个明确的入口文件：\n\n"
+                "  · main.py（推荐）\n"
+                "  · 或者目录里只有一个 .py\n\n"
+                "这个目录里有多个 .py，请指定其中一个改名叫 main.py。")
+            return
+
+        if not self._has_pyinstaller():
+            ans = messagebox.askyesno(
+                "缺 PyInstaller",
+                "打 Windows EXE 需要 PyInstaller，现在还没装。\n\n"
+                "要我自动装吗？（会执行 pip install pyinstaller）")
+            if ans:
+                self._pip_install_pyinstaller()
+            return
+
+        self.busy = True
+        self.b_exe.configure(state="disabled")
+        self.set_status("📦 正在打包 EXE…", WARN_C)
+
+        def worker():
+            out_dir = os.path.join(proj, "EXE输出")
+            work_dir = os.path.join(proj, "_exe_build")
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+                os.makedirs(work_dir, exist_ok=True)
+            except Exception as e:
+                self.log("❌ 建输出目录失败：%s" % e, "err")
+                self.busy = False
+                self.after(0, lambda: self.b_exe.configure(state="normal"))
+                return
+
+            cmd = [
+                sys.executable, "-m", "PyInstaller",
+                "--noconfirm", "--clean",
+                "--onefile",
+                "--distpath", out_dir,
+                "--workpath", work_dir,
+                "--specpath", work_dir,
+                entry,
+            ]
+
+            self.log("")
+            self.log("📦 开始打包 Windows EXE", "ok")
+            self.log("   入口：%s" % entry)
+            self.log("   输出：%s" % out_dir)
+            self.log("   模式：单文件（--onefile）")
+            self.log("")
+
+            code = -1
+            try:
+                flags = 0x08000000 if os.name == "nt" else 0
+                proc = subprocess.Popen(
+                    cmd, cwd=proj,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=flags,
+                )
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line:
+                        self.log("  " + line)
+                proc.wait()
+                code = proc.returncode
+            except Exception as e:
+                self.log("❌ 打包出错：%s" % e, "err")
+            finally:
+                self.busy = False
+                self.after(0, lambda: self.b_exe.configure(state="normal"))
+
+            if code == 0:
+                exes = []
+                try:
+                    exes = [f for f in os.listdir(out_dir) if f.lower().endswith(".exe")]
+                except Exception:
+                    pass
+                self.log("")
+                if exes:
+                    full = os.path.join(out_dir, exes[0])
+                    try:
+                        mb = os.path.getsize(full) / (1024 * 1024)
+                        self.log("✅ 打好了：%s（%.1f MB）" % (full, mb), "ok")
+                    except Exception:
+                        self.log("✅ 打好了：%s" % full, "ok")
+                    self.set_status("EXE 完成", OK_C)
+                else:
+                    self.log("⚠️ 命令成功了，但 EXE输出 里没找到 exe", "warn")
+                    self.set_status("EXE 异常", WARN_C)
+            else:
+                self.log("❌ 打包失败（退出码 %s）" % code, "err")
+                self.log("   可以把日志喂给「🔍 诊断打包错误」让 AI 看看", "warn")
+                self.set_status("EXE 打包失败", BAD_C)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pip_install_pyinstaller(self):
+        self.log("📦 正在安装 PyInstaller（可能要一两分钟）…", "warn")
+        self.set_status("安装 PyInstaller…", WARN_C)
+
+        def worker():
+            try:
+                flags = 0x08000000 if os.name == "nt" else 0
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "pip", "install", "pyinstaller"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=flags,
+                )
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line:
+                        self.log("  " + line)
+                proc.wait()
+                if proc.returncode == 0:
+                    self.log("✅ PyInstaller 装好了，再点一次「⑤ 打 Windows EXE」", "ok")
+                    self.set_status("PyInstaller 就绪", OK_C)
+                else:
+                    self.log("❌ 安装失败，可以手动跑：pip install pyinstaller", "err")
+                    self.set_status("安装失败", BAD_C)
+            except Exception as e:
+                self.log("❌ 安装出错：%s" % e, "err")
+                self.set_status("安装失败", BAD_C)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ---------------- 日志 ----------------
     def log(self, msg, tag=None):
@@ -1495,7 +1661,7 @@ def selftest():
     打包成 --windowed 的 exe 后看不到控制台，所以结果同时写文件。
 
     用法:
-        python 川叶打包助手.py --selftest
+        python 川叶打包助手.py   # 入口文件名暂未改，见 README --selftest
         dist\\川叶打包助手.exe --selftest
     """
     lines = [

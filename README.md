@@ -1,4 +1,4 @@
-# 🐋 川叶打包助手 · Chuanye Packer
+# 🐋 Rileaf 打包 · Rileaf Packer
 
 **把 Python (Kivy) 工程打包成 Android APK** —— Windows 上双击就能用，**全走国内镜像，不需要 VPN**。
 
@@ -62,7 +62,7 @@ wsl --install -d Ubuntu
 
 ### 第 1 步：拿到工具
 
-从 [Releases](../../releases) 下载 `川叶打包助手.exe`，双击。
+从 [Releases](../../releases) 下载 `Rileaf打包.exe`，双击。
 
 ### 第 2 步：一键搭建环境
 
