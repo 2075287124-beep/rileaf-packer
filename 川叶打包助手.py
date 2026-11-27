@@ -19,6 +19,7 @@
 """
 
 import ctypes
+import json
 import os
 import queue
 import re
@@ -27,6 +28,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 
 import tkinter as tk
@@ -477,6 +480,11 @@ class PackerApp(tk.Tk):
         self.checks = {}          # 检查项 -> 状态标签
         self.busy = False
 
+        # AI 助手：默认连本地 llama.cpp 服务（川叶AI聊天用的那个）
+        self.ai_host = "http://127.0.0.1:1234"
+        self.ai_model = None      # 自动探测，探测到就缓存
+        self.ai_busy = False
+
         # 当前工程 —— 可以随时切换（默认还是川叶视频模块）
         self.project_dir = HOST_BUILD_DIR
         self.apk_out = os.path.join(self.project_dir, "APK输出")
@@ -587,6 +595,21 @@ class PackerApp(tk.Tk):
         self.b_open = self._btn(btns, "打开输出目录", self.on_open_out, "#cba6f7")
 
         # ---- 日志区 ----
+        # ---------------- AI 助手 ----------------
+        ai_box = tk.LabelFrame(self, text=" 🤖 AI 助手（本地模型，不联网） ",
+                               bg=BG, fg=FG,
+                               font=("Microsoft YaHei", 10, "bold"),
+                               bd=1, relief="groove")
+        ai_box.pack(fill="x", padx=14, pady=(6, 0))
+
+        ai_row = tk.Frame(ai_box, bg=BG)
+        ai_row.pack(fill="x", padx=8, pady=(6, 8))
+
+        self._btn(ai_row, "🔍 诊断打包错误", self.on_ai_diagnose, "#f9e2af")
+        self._btn(ai_row, "📝 AI 写 spec", self.on_ai_spec, "#89dceb")
+        self._btn(ai_row, "🧠 解释这个工程", self.on_ai_explain, "#cba6f7")
+        self._btn(ai_row, "⚙️ 模型", self.on_ai_settings, "#a6adc8")
+
         log_box = tk.LabelFrame(self, text=" 日志 ", bg=BG, fg=FG,
                                 font=("Microsoft YaHei", 10, "bold"),
                                 bd=1, relief="groove")
@@ -618,6 +641,342 @@ class PackerApp(tk.Tk):
                       padx=12, pady=7, cursor="hand2")
         b.pack(side="left", padx=3, pady=2)
         return b
+
+    # ---------------- AI 助手 ----------------
+    def _ai_base(self):
+        return (getattr(self, "ai_host", "") or "http://127.0.0.1:1234").rstrip("/")
+
+    def _ai_probe_model(self):
+        """问一下服务现在加载的是哪个模型"""
+        base = self._ai_base()
+        req = urllib.request.Request(base + "/v1/models", method="GET")
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace")).get("data") or []
+        if not data:
+            raise RuntimeError("模型服务没有加载任何模型")
+        return data[0].get("id")
+
+    def _ai_chat(self, prompt, system=None, max_tokens=900, timeout=300):
+        """同步调一次本地模型（必须在后台线程里调）"""
+        base = self._ai_base()
+
+        model = self.ai_model
+        if not model:
+            model = self._ai_probe_model()
+            self.ai_model = model
+
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+
+        body = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.45,
+            # 小模型在低温度下容易陷入复读，加两个惩罚压住
+            "frequency_penalty": 0.4,
+            "presence_penalty": 0.2,
+            "max_tokens": max_tokens,
+            "stream": False,
+            # 排错要的是结论，不是思考过程，所以把思考关掉（快好几倍）
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+
+        req = urllib.request.Request(
+            base + "/v1/chat/completions",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            j = json.loads(resp.read().decode("utf-8", "replace"))
+
+        return (j["choices"][0]["message"].get("content") or "").strip()
+
+    @staticmethod
+    def _ai_dedupe(text):
+        """小模型偶尔会复读同一行，这里把重复折叠掉"""
+        lines = text.splitlines()
+
+        # 第一遍：连续重复（第 3 次起丢掉）
+        stage1 = []
+        repeat_run = 0
+        last = None
+        for line in lines:
+            key = line.strip()
+            if key and key == last:
+                repeat_run += 1
+                if repeat_run >= 2:
+                    continue
+            else:
+                repeat_run = 0
+                last = key
+            stage1.append(line)
+
+        # 第二遍：某个长行总共出现超过 6 次，后面的丢掉
+        seen = {}
+        stage2 = []
+        for line in stage1:
+            key = line.strip()
+            if key and len(key) > 12:
+                seen[key] = seen.get(key, 0) + 1
+                if seen[key] > 6:
+                    continue
+            stage2.append(line)
+
+        result = "\n".join(stage2)
+        # 去掉的行太多就提示一下
+        if len(stage2) < len(lines) * 0.85:
+            result += "\n\n（原回答里有大量重复，已自动折叠）"
+        return result
+
+    def _ai_run(self, title, prompt, system=None, max_tokens=900):
+        """后台跑 AI，结果打到日志里"""
+        if self.ai_busy:
+            messagebox.showinfo("等一下", "上一个 AI 任务还在跑")
+            return
+
+        self.ai_busy = True
+
+        def worker():
+            self.log("🤖 %s —— 本地模型正在想…" % title, "warn")
+            self.set_status("🤖 AI 思考中…", WARN_C)
+            try:
+                out = self._ai_chat(prompt, system, max_tokens=max_tokens)
+            except urllib.error.URLError as e:
+                self.log("❌ 连不上本地模型（%s）。先双击「启动川叶AI.bat」把模型跑起来。" % self._ai_base(), "err")
+                self.log("   %s" % e, "err")
+                self.set_status("AI 未连接", BAD_C)
+                return
+            except Exception as e:
+                self.log("❌ AI 调用失败：%s" % e, "err")
+                self.set_status("AI 失败", BAD_C)
+                return
+            finally:
+                self.ai_busy = False
+
+            if not out:
+                self.log("⚠️ 模型没返回内容（上下文太长被截断？）", "warn")
+                self.set_status("AI 空回答", WARN_C)
+                return
+
+            out = self._ai_dedupe(out)
+
+            self.log("")
+            self.log("┌─ %s ────────────────────" % title, "ok")
+            for line in out.splitlines():
+                self.log("│ " + line)
+            self.log("└──────────────────────────────", "ok")
+            self.log("")
+            self.set_status("AI 完成", OK_C)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _proj_files(self, exts, limit=80):
+        """扫工程里指定后缀的文件（返回相对路径）"""
+        proj = self.project_dir
+        if not proj or not os.path.isdir(proj):
+            return []
+
+        skip = {".buildozer", "build", "dist", "__pycache__", ".git",
+                "备份", "历史脚本", "APK输出"}
+        out = []
+        for root, dirs, files in os.walk(proj):
+            dirs[:] = [d for d in dirs if d not in skip]
+            for f in files:
+                if os.path.splitext(f)[1].lower() in exts:
+                    out.append(os.path.relpath(os.path.join(root, f), proj))
+                    if len(out) >= limit:
+                        return out
+        return out
+
+    def on_ai_diagnose(self):
+        try:
+            content = self.log_text.get("end-500l", "end")
+        except Exception:
+            content = ""
+
+        if not content or len(content.strip()) < 30:
+            messagebox.showinfo("没有日志",
+                                "日志框里还没内容。\n先点一次「一键打包」，失败后再来诊断。")
+            return
+
+        prompt = (
+            "下面是一个「Python(Kivy) → Android APK」打包工具"
+            "（WSL + buildozer + python-for-android）的运行日志。\n\n"
+            "请你判断：\n"
+            "1. 这次打包成功了吗？\n"
+            "2. 如果失败，最根本的原因是什么（别只重复报错行的字面意思）？\n"
+            "3. 具体怎么修？给能照着做的步骤。\n\n"
+            "要求：中文，简洁。先说结论，再说修法。不要复述日志。\n\n"
+            "===== 日志 =====\n" + content[-6000:]
+        )
+
+        self._ai_run(
+            "诊断打包错误",
+            prompt,
+            system="你是 Android 打包排错专家，精通 buildozer、python-for-android、NDK、Gradle、Kivy。回答要一针见血。",
+        )
+
+    def on_ai_spec(self):
+        proj = self.project_dir
+        if not proj or not os.path.isdir(proj):
+            messagebox.showwarning("没有工程", "先选一个工程")
+            return
+
+        py_files = self._proj_files({".py"}, limit=40)
+        kv_files = self._proj_files({".kv"}, limit=20)
+
+        if not py_files:
+            messagebox.showinfo("空工程", "这个目录里没找到 .py 文件")
+            return
+
+        imports = set()
+        stdlib = {
+            "os", "sys", "re", "json", "time", "math", "random", "datetime",
+            "threading", "queue", "collections", "itertools", "functools",
+            "pathlib", "shutil", "subprocess", "ctypes", "io", "base64",
+            "hashlib", "typing", "dataclasses", "enum", "logging", "traceback",
+            "urllib", "socket", "struct", "copy", "glob", "tempfile", "uuid",
+        }
+        for rel in py_files[:20]:
+            try:
+                with open(os.path.join(proj, rel), "r",
+                          encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        m = re.match(r"^\s*(?:from|import)\s+([A-Za-z_][\w.]*)", line)
+                        if not m:
+                            continue
+                        top = m.group(1).split(".")[0]
+                        if top and top not in stdlib:
+                            imports.add(top)
+            except Exception:
+                pass
+
+        existing = ""
+        spec_path = os.path.join(proj, "buildozer.spec")
+        if os.path.exists(spec_path):
+            try:
+                with open(spec_path, "r", encoding="utf-8", errors="replace") as f:
+                    existing = f.read()[:2500]
+            except Exception:
+                pass
+
+        prompt = (
+            "我要给下面这个 Python(Kivy) 工程写 buildozer.spec。\n\n"
+            "工程里的 .py 文件：\n" + "\n".join("  - " + p for p in py_files) + "\n\n"
+            + ("工程里的 .kv 文件：\n" + "\n".join("  - " + p for p in kv_files) + "\n\n" if kv_files else "")
+            + "扫描到的第三方 import：" + (", ".join(sorted(imports)) if imports else "（没有）") + "\n\n"
+            + ("现有的 buildozer.spec：\n" + existing + "\n\n" if existing else "")
+            + "请生成一份完整的 buildozer.spec，要求：\n"
+            "1. requirements 里包含 kivy 和上面扫到的第三方包（不要塞标准库）\n"
+            "2. android.api / ndk 用合理版本\n"
+            "3. 每一项加中文注释说明是干什么的\n\n"
+            "直接输出 spec 文本，用 ``` 包起来，别写太多解释。"
+        )
+
+        self._ai_run(
+            "生成 buildozer.spec",
+            prompt,
+            system="你是 Python-for-Android 打包专家，写过大量 buildozer.spec。",
+            max_tokens=1400,
+        )
+
+    def on_ai_explain(self):
+        proj = self.project_dir
+        if not proj or not os.path.isdir(proj):
+            messagebox.showwarning("没有工程", "先选一个工程")
+            return
+
+        py_files = self._proj_files({".py"}, limit=25)
+        if not py_files:
+            messagebox.showinfo("空工程", "这个目录里没找到 .py 文件")
+            return
+
+        snippets = []
+        for rel in py_files[:12]:
+            try:
+                with open(os.path.join(proj, rel), "r",
+                          encoding="utf-8", errors="replace") as f:
+                    snippets.append("### " + rel + "\n" + f.read(1200))
+            except Exception:
+                pass
+
+        prompt = (
+            "下面是一个准备打包成 Android APK 的 Python 工程。\n\n"
+            "目录：" + proj + "\n\n"
+            "文件清单：\n" + "\n".join("  - " + p for p in py_files) + "\n\n"
+            "部分源码：\n\n" + "\n\n".join(snippets) + "\n\n"
+            "请回答三件事：\n"
+            "1. 这个工程是干什么的？（两句话）\n"
+            "2. 打包成 Android 时最容易出问题的地方在哪？（具体到文件和原因）\n"
+            "3. 有哪些会直接让 APK 跑起来就崩的坑？\n\n"
+            "中文，简洁，按点回答。"
+        )
+
+        self._ai_run(
+            "解释这个工程",
+            prompt,
+            system="你是 Android 打包与 Python 代码审查专家。",
+            max_tokens=1200,
+        )
+
+    def on_ai_settings(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("AI 模型设置")
+        dlg.configure(bg=BG)
+        dlg.geometry("540x250")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        tk.Label(dlg, text="服务地址（llama.cpp 的 OpenAI 兼容接口）",
+                 bg=BG, fg=FG, font=("Microsoft YaHei", 9)).pack(anchor="w", padx=16, pady=(14, 2))
+        e_host = tk.Entry(dlg, bg="#313244", fg=FG, bd=0,
+                          insertbackground=FG, font=("Consolas", 10))
+        e_host.pack(fill="x", padx=16, ipady=5)
+        e_host.insert(0, self._ai_base())
+
+        tk.Label(dlg, text="模型名（留空 = 自动探测）",
+                 bg=BG, fg=FG, font=("Microsoft YaHei", 9)).pack(anchor="w", padx=16, pady=(12, 2))
+        e_model = tk.Entry(dlg, bg="#313244", fg=FG, bd=0,
+                           insertbackground=FG, font=("Consolas", 10))
+        e_model.pack(fill="x", padx=16, ipady=5)
+        e_model.insert(0, self.ai_model or "")
+
+        msg = tk.Label(dlg, text="", bg=BG, fg=OK_C, font=("Microsoft YaHei", 9))
+        msg.pack(anchor="w", padx=16, pady=(10, 0))
+
+        def do_test():
+            host = (e_host.get().strip() or "http://127.0.0.1:1234").rstrip("/")
+            msg.configure(text="测试中…", fg=WARN_C)
+            dlg.update_idletasks()
+            try:
+                req = urllib.request.Request(host + "/v1/models", method="GET")
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "replace")).get("data") or []
+                if data:
+                    got = data[0].get("id")
+                    msg.configure(text="✅ 连上了，模型：" + str(got), fg=OK_C)
+                    e_model.delete(0, "end")
+                    e_model.insert(0, str(got))
+                else:
+                    msg.configure(text="⚠️ 连上了，但没加载模型", fg=WARN_C)
+            except Exception as e:
+                msg.configure(text="❌ 连不上：" + str(e)[:60], fg=BAD_C)
+
+        def do_save():
+            self.ai_host = e_host.get().strip() or "http://127.0.0.1:1234"
+            m = e_model.get().strip()
+            self.ai_model = m or None
+            self.log("AI 设置：%s  模型 %s" % (self.ai_host, self.ai_model or "自动探测"), "ok")
+            dlg.destroy()
+
+        row = tk.Frame(dlg, bg=BG)
+        row.pack(fill="x", padx=16, pady=14)
+        self._btn(row, "测试连接", do_test, "#a6e3a1")
+        self._btn(row, "保存", do_save, "#89b4fa")
+        self._btn(row, "取消", dlg.destroy, "#f38ba8")
 
     # ---------------- 日志 ----------------
     def log(self, msg, tag=None):
