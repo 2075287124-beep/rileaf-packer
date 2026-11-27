@@ -36,6 +36,10 @@ import tkinter as tk
 import tkinter.simpledialog as simpledialog
 from tkinter import ttk, messagebox, filedialog
 
+# 本地核心模块（core/ 目录）
+from core.ai_client import AIClient, AIError, COMMON_BASES
+from core import migrate_check
+
 try:                        # wintypes 只有 Windows 上才有
     from ctypes import wintypes
 except ImportError:         # pragma: no cover
@@ -480,9 +484,8 @@ class PackerApp(tk.Tk):
         self.checks = {}          # 检查项 -> 状态标签
         self.busy = False
 
-        # AI 助手：默认连本地 llama.cpp 服务（川叶AI聊天用的那个）
-        self.ai_host = "http://127.0.0.1:1234"
-        self.ai_model = None      # 自动探测，探测到就缓存
+        # AI 助手：用户自己填的 API（BYOK），存在 ~/.chuanye-packer/ai.json
+        self.ai = AIClient.load()
         self.ai_busy = False
 
         # 当前工程 —— 可以随时切换（默认还是川叶视频模块）
@@ -605,10 +608,11 @@ class PackerApp(tk.Tk):
         ai_row = tk.Frame(ai_box, bg=BG)
         ai_row.pack(fill="x", padx=8, pady=(6, 8))
 
+        self._btn(ai_row, "🩺 可迁移性体检", self.on_migrate_check, "#a6e3a1")
         self._btn(ai_row, "🔍 诊断打包错误", self.on_ai_diagnose, "#f9e2af")
         self._btn(ai_row, "📝 AI 写 spec", self.on_ai_spec, "#89dceb")
-        self._btn(ai_row, "🧠 解释这个工程", self.on_ai_explain, "#cba6f7")
-        self._btn(ai_row, "⚙️ 模型", self.on_ai_settings, "#a6adc8")
+        self._btn(ai_row, "🧠 解释工程", self.on_ai_explain, "#cba6f7")
+        self._btn(ai_row, "⚙️ API", self.on_ai_settings, "#a6adc8")
 
         log_box = tk.LabelFrame(self, text=" 日志 ", bg=BG, fg=FG,
                                 font=("Microsoft YaHei", 10, "bold"),
@@ -643,56 +647,13 @@ class PackerApp(tk.Tk):
         return b
 
     # ---------------- AI 助手 ----------------
-    def _ai_base(self):
-        return (getattr(self, "ai_host", "") or "http://127.0.0.1:1234").rstrip("/")
-
-    def _ai_probe_model(self):
-        """问一下服务现在加载的是哪个模型"""
-        base = self._ai_base()
-        req = urllib.request.Request(base + "/v1/models", method="GET")
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace")).get("data") or []
-        if not data:
-            raise RuntimeError("模型服务没有加载任何模型")
-        return data[0].get("id")
-
     def _ai_chat(self, prompt, system=None, max_tokens=900, timeout=300):
-        """同步调一次本地模型（必须在后台线程里调）"""
-        base = self._ai_base()
-
-        model = self.ai_model
-        if not model:
-            model = self._ai_probe_model()
-            self.ai_model = model
-
+        """调一次 AI（走 core.ai_client，用户自己配的接口）"""
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
-
-        body = {
-            "model": model,
-            "messages": messages,
-            "temperature": 0.45,
-            # 小模型在低温度下容易陷入复读，加两个惩罚压住
-            "frequency_penalty": 0.4,
-            "presence_penalty": 0.2,
-            "max_tokens": max_tokens,
-            "stream": False,
-            # 排错要的是结论，不是思考过程，所以把思考关掉（快好几倍）
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
-
-        req = urllib.request.Request(
-            base + "/v1/chat/completions",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            j = json.loads(resp.read().decode("utf-8", "replace"))
-
-        return (j["choices"][0]["message"].get("content") or "").strip()
+        return self.ai.chat(messages, max_tokens=max_tokens, timeout=timeout)
 
     @staticmethod
     def _ai_dedupe(text):
@@ -744,10 +705,11 @@ class PackerApp(tk.Tk):
             self.set_status("🤖 AI 思考中…", WARN_C)
             try:
                 out = self._ai_chat(prompt, system, max_tokens=max_tokens)
-            except urllib.error.URLError as e:
-                self.log("❌ 连不上本地模型（%s）。先双击「启动川叶AI.bat」把模型跑起来。" % self._ai_base(), "err")
-                self.log("   %s" % e, "err")
-                self.set_status("AI 未连接", BAD_C)
+            except AIError as e:
+                self.log("❌ AI 调用失败：%s" % e, "err")
+                if not self.ai.available():
+                    self.log("   点「⚙️ API」先把接口配好（服务地址 + Key + 模型名）", "warn")
+                self.set_status("AI 失败", BAD_C)
                 return
             except Exception as e:
                 self.log("❌ AI 调用失败：%s" % e, "err")
@@ -924,59 +886,153 @@ class PackerApp(tk.Tk):
 
     def on_ai_settings(self):
         dlg = tk.Toplevel(self)
-        dlg.title("AI 模型设置")
+        dlg.title("AI 接口设置（用你自己的 Key）")
         dlg.configure(bg=BG)
-        dlg.geometry("540x250")
+        dlg.geometry("580x430")
         dlg.transient(self)
         dlg.grab_set()
 
-        tk.Label(dlg, text="服务地址（llama.cpp 的 OpenAI 兼容接口）",
-                 bg=BG, fg=FG, font=("Microsoft YaHei", 9)).pack(anchor="w", padx=16, pady=(14, 2))
-        e_host = tk.Entry(dlg, bg="#313244", fg=FG, bd=0,
+        tk.Label(dlg, text="服务地址 Base URL（OpenAI 兼容，一般以 /v1 结尾）",
+                 bg=BG, fg=FG, font=("Microsoft YaHei", 9)).pack(anchor="w", padx=18, pady=(16, 3))
+        e_base = tk.Entry(dlg, bg="#313244", fg=FG, bd=0,
                           insertbackground=FG, font=("Consolas", 10))
-        e_host.pack(fill="x", padx=16, ipady=5)
-        e_host.insert(0, self._ai_base())
+        e_base.pack(fill="x", padx=18, ipady=5)
+        e_base.insert(0, self.ai.base_url)
 
-        tk.Label(dlg, text="模型名（留空 = 自动探测）",
-                 bg=BG, fg=FG, font=("Microsoft YaHei", 9)).pack(anchor="w", padx=16, pady=(12, 2))
-        e_model = tk.Entry(dlg, bg="#313244", fg=FG, bd=0,
+        # 常用地址快捷填充（不预设任何 Key）
+        quick = tk.Frame(dlg, bg=BG)
+        quick.pack(fill="x", padx=18, pady=(6, 0))
+        tk.Label(quick, text="常用：", bg=BG, fg="#6c7086",
+                 font=("Microsoft YaHei", 8)).pack(side="left")
+        for name, url in COMMON_BASES:
+            b = tk.Button(quick, text=name, bg="#313244", fg="#a6adc8", bd=0,
+                          font=("Microsoft YaHei", 8), padx=6, pady=2,
+                          cursor="hand2",
+                          command=lambda u=url: (e_base.delete(0, "end"), e_base.insert(0, u)))
+            b.pack(side="left", padx=2)
+
+        tk.Label(dlg, text="API Key",
+                 bg=BG, fg=FG, font=("Microsoft YaHei", 9)).pack(anchor="w", padx=18, pady=(14, 3))
+        e_key = tk.Entry(dlg, bg="#313244", fg=FG, bd=0, show="•",
+                         insertbackground=FG, font=("Consolas", 10))
+        e_key.pack(fill="x", padx=18, ipady=5)
+        e_key.insert(0, self.ai.api_key)
+
+        tk.Label(dlg, text="模型名（点右边按钮可以从服务端拉列表）",
+                 bg=BG, fg=FG, font=("Microsoft YaHei", 9)).pack(anchor="w", padx=18, pady=(14, 3))
+        mrow = tk.Frame(dlg, bg=BG)
+        mrow.pack(fill="x", padx=18)
+        e_model = tk.Entry(mrow, bg="#313244", fg=FG, bd=0,
                            insertbackground=FG, font=("Consolas", 10))
-        e_model.pack(fill="x", padx=16, ipady=5)
-        e_model.insert(0, self.ai_model or "")
+        e_model.pack(side="left", fill="x", expand=True, ipady=5)
+        e_model.insert(0, self.ai.model)
 
-        msg = tk.Label(dlg, text="", bg=BG, fg=OK_C, font=("Microsoft YaHei", 9))
-        msg.pack(anchor="w", padx=16, pady=(10, 0))
+        msg = tk.Label(dlg, text="", bg=BG, fg=OK_C,
+                       font=("Microsoft YaHei", 9), justify="left", wraplength=520)
+        msg.pack(anchor="w", padx=18, pady=(12, 0))
+
+        tk.Label(dlg, text="Key 只存在本机 ~/.chuanye-packer/ai.json，不会上传、不会进 git",
+                 bg=BG, fg="#6c7086", font=("Microsoft YaHei", 8)).pack(anchor="w", padx=18, pady=(10, 0))
+
+        def build_client():
+            return AIClient(base_url=e_base.get().strip(),
+                            api_key=e_key.get().strip(),
+                            model=e_model.get().strip())
 
         def do_test():
-            host = (e_host.get().strip() or "http://127.0.0.1:1234").rstrip("/")
+            c = build_client()
             msg.configure(text="测试中…", fg=WARN_C)
             dlg.update_idletasks()
+            ok, text = c.test()
+            msg.configure(text=("✅ " if ok else "❌ ") + text,
+                          fg=OK_C if ok else BAD_C)
+
+        def do_fetch_models():
+            c = build_client()
+            msg.configure(text="拉取模型列表…", fg=WARN_C)
+            dlg.update_idletasks()
             try:
-                req = urllib.request.Request(host + "/v1/models", method="GET")
-                with urllib.request.urlopen(req, timeout=6) as resp:
-                    data = json.loads(resp.read().decode("utf-8", "replace")).get("data") or []
-                if data:
-                    got = data[0].get("id")
-                    msg.configure(text="✅ 连上了，模型：" + str(got), fg=OK_C)
-                    e_model.delete(0, "end")
-                    e_model.insert(0, str(got))
-                else:
-                    msg.configure(text="⚠️ 连上了，但没加载模型", fg=WARN_C)
+                names = AIClient.list_models(c.base_url, c.api_key, timeout=20)
             except Exception as e:
-                msg.configure(text="❌ 连不上：" + str(e)[:60], fg=BAD_C)
+                msg.configure(text="❌ 拉取失败：" + str(e)[:90], fg=BAD_C)
+                return
+            if not names:
+                msg.configure(text="⚠️ 服务端没返回模型", fg=WARN_C)
+                return
+            msg.configure(text="找到 %d 个模型，选一个：" % len(names), fg=OK_C)
+
+            pick = tk.Toplevel(dlg)
+            pick.title("选择模型")
+            pick.configure(bg=BG)
+            pick.geometry("420x320")
+            pick.transient(dlg)
+
+            lb = tk.Listbox(pick, bg="#181825", fg=FG, bd=0,
+                            font=("Consolas", 10), selectbackground="#45475a")
+            lb.pack(fill="both", expand=True, padx=10, pady=10)
+            for n in names:
+                lb.insert("end", n)
+            if c.model in names:
+                lb.selection_set(names.index(c.model))
+
+            def use_it():
+                sel = lb.curselection()
+                if sel:
+                    e_model.delete(0, "end")
+                    e_model.insert(0, names[sel[0]])
+                pick.destroy()
+
+            self._btn(pick, "就用这个", use_it, "#a6e3a1")
 
         def do_save():
-            self.ai_host = e_host.get().strip() or "http://127.0.0.1:1234"
-            m = e_model.get().strip()
-            self.ai_model = m or None
-            self.log("AI 设置：%s  模型 %s" % (self.ai_host, self.ai_model or "自动探测"), "ok")
+            self.ai = build_client()
+            ok = self.ai.save()
+            if ok:
+                self.log("AI 接口已保存：%s" % self.ai.describe(), "ok")
+            else:
+                self.log("⚠️ AI 配置保存失败（写不进 ~/.chuanye-packer/）", "warn")
             dlg.destroy()
 
         row = tk.Frame(dlg, bg=BG)
-        row.pack(fill="x", padx=16, pady=14)
+        row.pack(fill="x", padx=18, pady=16)
         self._btn(row, "测试连接", do_test, "#a6e3a1")
+        self._btn(row, "拉取模型列表", do_fetch_models, "#89dceb")
         self._btn(row, "保存", do_save, "#89b4fa")
         self._btn(row, "取消", dlg.destroy, "#f38ba8")
+
+    # ---------------- 可迁移性体检 ----------------
+    def on_migrate_check(self):
+        proj = self.project_dir
+        if not proj or not os.path.isdir(proj):
+            messagebox.showwarning("没有工程", "先选一个工程")
+            return
+
+        self.set_status("🩺 正在体检…", WARN_C)
+        try:
+            rep = migrate_check.check(proj)
+            text = migrate_check.format_report(rep)
+        except Exception as e:
+            self.log("❌ 体检失败：%s" % e, "err")
+            self.set_status("体检失败", BAD_C)
+            return
+
+        self.log("")
+        for line in text.splitlines():
+            if line.startswith("🔴"):
+                self.log(line, "err")
+            elif line.startswith("🟡"):
+                self.log(line, "warn")
+            elif line.startswith("🟢") or line.startswith("结论"):
+                self.log(line, "ok")
+            else:
+                self.log(line)
+        self.log("")
+
+        fatal_n = len(rep["fatal"])
+        if fatal_n:
+            self.set_status("体检完成：%d 个致命问题" % fatal_n, BAD_C)
+        else:
+            self.set_status("体检完成", OK_C)
 
     # ---------------- 日志 ----------------
     def log(self, msg, tag=None):
