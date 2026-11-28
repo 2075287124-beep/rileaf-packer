@@ -7,6 +7,32 @@
   <code>Python 3</code> · <code>tkinter</code> · <code>WSL2</code> · <code>buildozer</code> · <code>PyInstaller</code> · <code>零第三方依赖</code>
 </p>
 
+<p align="center">
+  <img src="docs/img/main-window.png" width="760" alt="瑞莉芙打包主界面">
+</p>
+
+---
+
+## ⭐ 先看这个：你下载的 exe，是它自己打出来的
+
+**你从 [Releases](../../releases) 下载的 `RileafPacker.exe`，
+就是用这个工具打包自己生成的。**
+
+不是「我们额外做了个 exe 发给你」——
+是**用同一套流程**、同一排按钮，把自己的源码打成了一个能独立运行的程序。
+
+> 这就是它能做到的事。**效果如何，你双击打开就知道。**
+
+所以你可以把它当成一个**活样本**：
+
+- 它自己就是「带资源文件 + 自动藏控制台 + 单文件模式」的实际产物
+- 打完 15.19 MB，双击能跑，**不需要装 Python**
+- 连那 20 个 WSL 打包脚本都塞在它肚子里
+
+<p align="center">
+  <img src="docs/img/features.png" width="860" alt="打包记录 / AI 设置 / 打包成功日志">
+</p>
+
 ---
 
 ## 💭 为什么要做这个
