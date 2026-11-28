@@ -68,8 +68,20 @@ def _detect_base_dir() -> str:
 def _find_script_dir(base: str) -> str:
     """定位 _wsl_*.sh 所在目录。
 
-    exe 通常放在 dist/ 里，脚本在上一级；也兼容脚本与 exe 同级的情况。
+    三种情况都支持：
+      1. 脚本被打进 exe 了 → 在 sys._MEIPASS/_scripts 里
+      2. exe 放在 dist/，脚本在上一级
+      3. 脚本和 exe（或 .py）同级
     """
+    # ① 优先：打包时用 --add-data 塞进 exe 的那份
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        for 子目录 in ("_scripts", "."):
+            候选 = os.path.join(meipass, 子目录)
+            if os.path.exists(os.path.join(候选, "_wsl_check.sh")):
+                return 候选
+
+    # ② 从当前目录往上找 3 层
     d = base
     for _ in range(3):
         if os.path.exists(os.path.join(d, "_wsl_check.sh")):

@@ -1,10 +1,34 @@
-# 🐋 Rileaf 打包 · Rileaf Packer
+# 🐋 瑞莉芙打包 · Rileaf Packer
 
-**把 Python (Kivy) 工程打包成 Android APK** —— Windows 上双击就能用，**全走国内镜像，不需要 VPN**。
+> **给刚学编程的人用的「一键打包」工具。**
+> Python 代码 → Android APK / Windows EXE，**双击就能用，不用记命令**。
 
 <p align="center">
-  <code>Python 3</code> · <code>tkinter</code> · <code>WSL2</code> · <code>buildozer</code> · <code>零第三方依赖</code>
+  <code>Python 3</code> · <code>tkinter</code> · <code>WSL2</code> · <code>buildozer</code> · <code>PyInstaller</code> · <code>零第三方依赖</code>
 </p>
+
+---
+
+## 💭 为什么要做这个
+
+我刚开始学 Python 的时候，写了个小工具想发给朋友用。
+
+结果卡在「**打包**」这一步 —— **整整三天三夜**。
+
+不是代码写不出来，是这些东西：
+
+```
+Error: dl.google.com 连不上
+ERROR: Could not find a version that satisfies...
+aapt2 daemon startup failed
+ModuleNotFoundError: No module named 'xxx'
+```
+
+每一条都看得懂每个字母，**但就是不知道该改哪个文件**。
+
+> 后来才发现，**打包本身不难，难的是那些没人告诉你的坑**。
+
+所以有了这个工具。**我希望新学编程的人，不要因为打包把兴趣磨没了。**
 
 ---
 
@@ -28,6 +52,16 @@
 
 > 它不是在 buildozer 之外另造轮子 —— 而是把「WSL + buildozer 这套地狱流程」
 > 包成一个**双击就能用的窗口**，并且把国内特有的坑一个个填平。
+
+---
+
+## 🎯 现在能做三种打包
+
+| 目标 | 用什么 | 需要装什么 |
+|---|---|---|
+| **Python → Android APK** | WSL + buildozer | 一次性装 WSL（工具会带你） |
+| **Python → Windows EXE** | PyInstaller | **什么都不用**，点一下就行 |
+| **（规划中）JS / Java / C#** | 各家工具链 | 见[路线图](#-支持的语言路线图) |
 
 ---
 
