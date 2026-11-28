@@ -1194,6 +1194,35 @@ class PackerApp(tk.Tk):
         except Exception:
             有界面 = False
 
+        # ---- 要不要带额外的文件 / 文件夹 ----
+        额外 = []
+        if messagebox.askyesno(
+                "带额外文件吗？",
+                "很多程序光有代码跑不起来，还要带：\n"
+                "  · 图片 / 音频 / 配置文件（.png .wav .json .ini…）\n"
+                "  · 数据文件夹（比如 resources/、assets/）\n\n"
+                "要一起打进去吗？\n\n"
+                "「是」= 接下来让你选文件和文件夹\n"
+                "「否」= 只打代码，直接开始"):
+            try:
+                文件们 = filedialog.askopenfilenames(
+                    title="选要一起打包的文件（可多选，直接取消就跳过）",
+                    initialdir=proj)
+                额外.extend(文件们 or [])
+
+                目录 = filedialog.askdirectory(
+                    title="再选一个要整个打进去的文件夹（取消就跳过）",
+                    initialdir=proj)
+                if 目录 and os.path.normpath(目录) != os.path.normpath(proj):
+                    额外.append(目录)
+            except Exception as e:
+                self.log("（选文件出错了，跳过：%s）" % e, "warn")
+
+            if 额外:
+                self.log("📎 会一起打包 %d 项：" % len(额外), "ok")
+                for p in 额外:
+                    self.log("   %s" % p)
+
         self.busy = True
         self.b_exe.configure(state="disabled")
         self.set_status("📦 正在打包 EXE…", WARN_C)
@@ -1222,6 +1251,19 @@ class PackerApp(tk.Tk):
                 cmd.append("--windowed")
             if 图标:
                 cmd += ["--icon", 图标]
+
+            # 额外文件 / 文件夹 → --add-data "源;目标"
+            # Windows 用 ; 分隔，其他平台用 :
+            for 项 in 额外:
+                try:
+                    if os.path.isdir(项):
+                        目标目录 = os.path.basename(os.path.normpath(项))
+                    else:
+                        目标目录 = "."
+                    cmd += ["--add-data", "%s%s%s" % (项, os.pathsep, 目标目录)]
+                except Exception:
+                    pass
+
             cmd.append(entry)
 
             self.log("")
@@ -1231,6 +1273,8 @@ class PackerApp(tk.Tk):
             self.log("   模式：%s" % ("单文件" if 单文件 else "目录版"))
             self.log("   控制台：%s" % ("隐藏" if 有界面 else "保留"))
             self.log("   图标：%s" % (os.path.basename(图标) if 图标 else "默认"))
+            if 额外:
+                self.log("   附加：%d 项" % len(额外))
             self.log("")
 
             code = -1

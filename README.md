@@ -183,6 +183,31 @@ wsl -d Ubuntu -e bash "/mnt/d/<你的路径>/_wsl_env_all.sh" --check
 
 打完之后点「**打开输出目录**」就跳到产物所在的文件夹（会记住是哪个）。
 
+### 📎 带资源文件（图片 / 配置 / 数据）
+
+很多程序光有代码跑不起来，还要带资源。打包时会问你「**带额外文件吗？**」：
+
+选完之后 PyInstaller 会把它们塞进 exe —— **但你的代码里必须用正确的方式找它们**：
+
+```python
+import os
+import sys
+
+def resource_path(rel):
+    """打包前后都能找到资源文件的写法"""
+    base = sys._MEIPASS if hasattr(sys, "_MEIPASS") \
+           else os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, rel)
+
+# 用法
+图片 = resource_path("assets/icon.png")
+配置 = resource_path("config.json")
+```
+
+> ⚠️ **千万别用相对路径** `open("assets/icon.png")` ——
+> 打包后工作目录变了，会直接 `FileNotFoundError`。
+> **这是新手最常见的一个坑**（本工具自己的 `resource_path()` 就是干这个的）。
+
 ---
 
 ## 📜 打包记录
