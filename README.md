@@ -81,7 +81,10 @@ ModuleNotFoundError: No module named 'xxx'
 
 ## 🚀 快速开始
 
-### 第 0 步：准备 WSL + Ubuntu（只需要做一次）
+> **只想打 Windows EXE？** 直接跳到「第 1 步」，**不用装 WSL**。
+> WSL 只有打 Android APK 才需要。
+
+### 第 0 步：准备 WSL + Ubuntu（只在打 APK 时需要，且只做一次）
 
 Windows 上以**管理员身份**打开 PowerShell：
 
@@ -96,7 +99,10 @@ wsl --install -d Ubuntu
 
 ### 第 1 步：拿到工具
 
-从 [Releases](../../releases) 下载 `Rileaf打包.exe`，双击。
+从 [Releases](../../releases) 下载 `RileafPacker.exe`，双击。
+
+> Windows 可能提示「已保护你的电脑」→ 点「**更多信息**」→「**仍要运行**」。
+> 这是没有代码签名的正常现象，不是病毒。
 
 ### 第 2 步：一键搭建环境
 
