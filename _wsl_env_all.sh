@@ -332,8 +332,30 @@ stage_ndk() {
   step "4/6  Android NDK $NDK_VER"
 
   local dest="$SDK_ROOT/$NDK_NAME"
+  local clang="$dest/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+
   if [ -d "$dest" ] && [ "$FORCE" != "1" ]; then
     ok "NDK 已存在（$(du -sh "$dest" 2>/dev/null | awk '{print $1}')）"
+    # ---- 顺带校验 clang（2026-09-18 踩过：符号链接被解成 8 字节空壳）----
+    if "$clang" --version >/dev/null 2>&1; then
+      ok "NDK 的 clang 可用（$("$clang" --version 2>&1 | head -1 | cut -c1-44)）"
+    else
+      fail "NDK 的 clang 不可用 —— 符号链接八成被解坏了"
+      info "  症状：构建时报 Couldn't find executable for CC"
+      if [ "$CHECK_ONLY" = "1" ]; then
+        info "  修复：重跑本脚本（不带 --check），会自动重新解压 NDK"
+      elif [ -s "$DL_CACHE/$NDK_ZIP" ]; then
+        info "  正在重新解压 NDK 修复（本地已有 zip）…"
+        ( cd "$SDK_ROOT" && rm -rf "$NDK_NAME" && unzip -q -o "$DL_CACHE/$NDK_ZIP" )
+        if "$clang" --version >/dev/null 2>&1; then
+          ok "  重建后 clang 可用了"
+        else
+          fail "  重建后仍不可用 —— 建议删掉 NDK 目录后重跑（会重新下载）"
+        fi
+      else
+        info "  没找到缓存的 NDK zip，删掉 $dest 后重跑本脚本即可"
+      fi
+    fi
     return
   fi
   if [ "$CHECK_ONLY" = "1" ]; then

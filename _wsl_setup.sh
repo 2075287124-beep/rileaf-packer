@@ -66,7 +66,23 @@ echo "  源工程: $SRC"
 [ -f "$SRC/main.py" ]        || echo "  ⚠️ 警告：工程里没有 main.py（Kivy 应用入口）"
 [ -f "$SRC/buildozer.spec" ] || echo "  ⚠️ 警告：工程里没有 buildozer.spec（打包配置）"
 
-rm -rf "$DST"
+# ─────────────────────────────────────────────────────────────────────
+# 🔴 关键：绝对不要 rm -rf 整个 $DST！
+#    $DST/.buildozer 里装着 python-for-android 【和全部编译缓存】，
+#    删掉它 = 下一次构建要从头编译 CPython 和所有依赖（1~2 小时），
+#    而且我们给 p4a 打的补丁（PYTHONPATH / gradle 内存）也一起没了。
+#    （2026-09-18 踩过这个坑）
+# ─────────────────────────────────────────────────────────────────────
+mkdir -p "$DST"
+if [ -d "$DST/.buildozer" ]; then
+  echo "  ℹ️  保留已有的 .buildozer（p4a + 编译缓存，重建要 1~2 小时）"
+  # 只清掉工程文件，留下 .buildozer
+  find "$DST" -mindepth 1 -maxdepth 1 ! -name '.buildozer' -exec rm -rf {} + 2>/dev/null
+else
+  echo "  ℹ️  首次构建（还没有 .buildozer）"
+  # 连隐藏文件一起清（但不删目录本身）
+  find "$DST" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+fi
 mkdir -p "$DST"
 
 # 整个工程复制过去，排除不需要的（备份 / 产物 / 缓存）

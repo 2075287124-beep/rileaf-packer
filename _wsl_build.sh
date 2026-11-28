@@ -25,6 +25,14 @@ echo
 echo "=========================================="
 echo "2) 打包前关键配置确认"
 echo "=========================================="
+# 判断这次大概要多久 —— 编译缓存是快慢的关键
+BUILD_CACHE=/root/chuanye_build/.buildozer/android/platform/build-arm64-v8a
+if [ -d "$BUILD_CACHE" ]; then
+  CACHE_SZ=$(du -sh /root/chuanye_build/.buildozer 2>/dev/null | awk '{print $1}')
+  echo "  ♻️  有编译缓存 ($CACHE_SZ) → 增量构建，通常 3~10 分钟"
+else
+  echo "  🆕 没有编译缓存 → 首次构建要编译 CPython + 所有依赖，约 60~120 分钟"
+fi
 echo "  pip break-system-packages: $(python3 -m pip config get global.break-system-packages 2>/dev/null || echo '未设置')"
 echo "  pip index-url            : $(python3 -m pip config get global.index-url 2>/dev/null || echo '默认')"
 echo "  warn_on_root             : $(grep '^warn_on_root' buildozer.spec)"
