@@ -1008,32 +1008,90 @@ class PackerApp(tk.Tk):
             messagebox.showwarning("没有工程", "先选一个工程")
             return
 
-        self.set_status("🩺 正在体检…", WARN_C)
-        try:
-            rep = migrate_check.check(proj)
-            text = migrate_check.format_report(rep)
-        except Exception as e:
-            self.log("❌ 体检失败：%s" % e, "err")
-            self.set_status("体检失败", BAD_C)
-            return
-
-        self.log("")
-        for line in text.splitlines():
-            if line.startswith("🔴"):
-                self.log(line, "err")
-            elif line.startswith("🟡"):
-                self.log(line, "warn")
-            elif line.startswith("🟢") or line.startswith("结论"):
-                self.log(line, "ok")
-            else:
-                self.log(line)
-        self.log("")
-
-        fatal_n = len(rep["fatal"])
-        if fatal_n:
-            self.set_status("体检完成：%d 个致命问题" % fatal_n, BAD_C)
+        # 让用户选目标（两个目标的致命清单完全不同）
+        选安卓 = messagebox.askyesnocancel(
+            "体检目标",
+            "要体检哪个目标？\n\n"
+            "「是」= Android APK（tkinter 这类会标红）\n"
+            "「否」= Windows EXE（tkinter 完全没问题）\n"
+            "「取消」= 两个都看")
+        if 选安卓 is None:
+            目标列表 = [("android", "Android APK"), ("exe", "Windows EXE")]
+        elif 选安卓:
+            目标列表 = [("android", "Android APK")]
         else:
-            self.set_status("体检完成", OK_C)
+            目标列表 = [("exe", "Windows EXE")]
+
+        self.set_status("🩺 正在体检…", WARN_C)
+
+        for target, 平台名 in 目标列表:
+            try:
+                rep = migrate_check.check(proj, target)
+                text = migrate_check.format_report(rep)
+            except Exception as e:
+                self.log("❌ %s 体检失败：%s" % (平台名, e), "err")
+                continue
+
+            self.log("")
+            for line in text.splitlines():
+                if line.startswith("🔴"):
+                    self.log(line, "err")
+                elif line.startswith("🟡"):
+                    self.log(line, "warn")
+                elif line.startswith("🟢") or line.startswith("结论"):
+                    self.log(line, "ok")
+                else:
+                    self.log(line)
+            self.log("")
+
+            fatal_n = len(rep["fatal"])
+            if fatal_n:
+                self.set_status("体检完成：%d 个致命问题" % fatal_n, BAD_C)
+            else:
+                self.set_status("体检完成", OK_C)
+
+    # ---------------- 打包前自动体检 ----------------
+    def _preflight(self, target):
+        """
+        打包前自动跑一遍可迁移性体检。
+        target = "android" / "exe"
+        返回 True 表示「可以继续打包」。
+        """
+        proj = self.project_dir
+        if not proj or not os.path.isdir(proj):
+            return True
+
+        平台名 = "Android" if target == "android" else "Windows"
+
+        try:
+            rep = migrate_check.check(proj, target)
+        except Exception as e:
+            self.log("（打包前体检自己出错了，跳过：%s）" % e, "warn")
+            return True
+
+        fatal = rep["fatal"]
+        warn = rep["warn"]
+
+        if not fatal:
+            if warn:
+                self.log("🩺 打包前体检：无致命问题 ✅（%d 个要注意的）" % len(warn), "ok")
+            else:
+                self.log("🩺 打包前体检：完全通过 ✅", "ok")
+            return True
+
+        self.log("🩺 打包前体检：发现 %d 个致命问题" % len(fatal), "err")
+        for mod, why, fix, files in fatal[:6]:
+            self.log("   %s — %s" % (mod, why), "err")
+            self.log("     → %s" % fix, "warn")
+        if len(fatal) > 6:
+            self.log("   … 还有 %d 个" % (len(fatal) - 6), "err")
+
+        详情 = "\n".join("· %s — %s" % (m, f) for m, w, f, _ in fatal[:6])
+        return messagebox.askyesno(
+            "体检没通过",
+            "这个工程有 %d 个依赖迁不到 %s：\n\n%s\n\n"
+            "打出来大概率跑不起来。\n\n还是要打吗？"
+            % (len(fatal), 平台名, 详情))
 
     # ---------------- 打包成 Windows EXE（PyInstaller，不走 WSL） ----------------
     def _find_entry_file(self, proj):
@@ -1091,6 +1149,41 @@ class PackerApp(tk.Tk):
                 self._pip_install_pyinstaller()
             return
 
+        # ---- 打包前自动体检 ----
+        if not self._preflight("exe"):
+            self.log("已取消打包", "warn")
+            self.set_status("已取消", WARN_C)
+            return
+
+        # ---- 选模式 ----
+        模式 = messagebox.askyesnocancel(
+            "打包模式",
+            "单文件版：只出一个 exe，方便发给别人\n"
+            "          代价是每次启动要先解压（慢 1~3 秒）\n\n"
+            "目录版：出一个文件夹，启动快\n"
+            "        代价是整个文件夹要一起发出去\n\n"
+            "「是」= 单文件版    「否」= 目录版    「取消」= 不打了")
+        if 模式 is None:
+            self.log("已取消打包", "warn")
+            return
+        单文件 = 模式
+
+        # ---- 自动找图标 ----
+        图标 = None
+        for 候选 in ("icon.ico", "app.ico", "favicon.ico"):
+            _p = os.path.join(proj, 候选)
+            if os.path.exists(_p):
+                图标 = _p
+                break
+
+        # ---- 自动判断要不要藏黑窗口 ----
+        界面库 = {"tkinter", "kivy", "kivymd", "PyQt5", "PyQt6", "PySide2", "PySide6", "wx"}
+        try:
+            _imports, _ = migrate_check.scan_imports(proj)
+            有界面 = any(m in 界面库 for m in _imports)
+        except Exception:
+            有界面 = False
+
         self.busy = True
         self.b_exe.configure(state="disabled")
         self.set_status("📦 正在打包 EXE…", WARN_C)
@@ -1110,18 +1203,24 @@ class PackerApp(tk.Tk):
             cmd = [
                 sys.executable, "-m", "PyInstaller",
                 "--noconfirm", "--clean",
-                "--onefile",
                 "--distpath", out_dir,
                 "--workpath", work_dir,
                 "--specpath", work_dir,
-                entry,
             ]
+            cmd.append("--onefile" if 单文件 else "--onedir")
+            if 有界面:
+                cmd.append("--windowed")
+            if 图标:
+                cmd += ["--icon", 图标]
+            cmd.append(entry)
 
             self.log("")
             self.log("📦 开始打包 Windows EXE", "ok")
             self.log("   入口：%s" % entry)
             self.log("   输出：%s" % out_dir)
-            self.log("   模式：单文件（--onefile）")
+            self.log("   模式：%s" % ("单文件" if 单文件 else "目录版"))
+            self.log("   控制台：%s" % ("隐藏" if 有界面 else "保留"))
+            self.log("   图标：%s" % (os.path.basename(图标) if 图标 else "默认"))
             self.log("")
 
             code = -1
@@ -1146,19 +1245,41 @@ class PackerApp(tk.Tk):
                 self.after(0, lambda: self.b_exe.configure(state="normal"))
 
             if code == 0:
-                exes = []
+                # 找产物：单文件直接在 out_dir 下；目录版在 out_dir\<程序名>\ 里面
+                候选 = []
                 try:
-                    exes = [f for f in os.listdir(out_dir) if f.lower().endswith(".exe")]
+                    for f in os.listdir(out_dir):
+                        完整 = os.path.join(out_dir, f)
+                        if os.path.isfile(完整) and f.lower().endswith(".exe"):
+                            候选.append(完整)
+                        elif os.path.isdir(完整):
+                            for sub in os.listdir(完整):
+                                sub完整 = os.path.join(完整, sub)
+                                if sub.lower().endswith(".exe") and os.path.isfile(sub完整):
+                                    候选.append(sub完整)
                 except Exception:
                     pass
+
                 self.log("")
-                if exes:
-                    full = os.path.join(out_dir, exes[0])
+                if 候选:
+                    # 取最大的那个（通常就是主程序）
+                    full = max(候选, key=lambda p: os.path.getsize(p))
                     try:
-                        mb = os.path.getsize(full) / (1024 * 1024)
-                        self.log("✅ 打好了：%s（%.1f MB）" % (full, mb), "ok")
+                        大小 = "%.1f MB" % (os.path.getsize(full) / (1024 * 1024))
                     except Exception:
-                        self.log("✅ 打好了：%s" % full, "ok")
+                        大小 = "?"
+
+                    self.log("=" * 54, "ok")
+                    self.log("  ✅ 打包成功", "ok")
+                    self.log("=" * 54, "ok")
+                    self.log("  程序：%s" % os.path.basename(full), "ok")
+                    self.log("  位置：%s" % os.path.dirname(full), "ok")
+                    self.log("  大小：%s" % 大小, "ok")
+                    self.log("  模式：%s" % ("单文件（发给别人就发这一个）"
+                                            if 单文件 else "目录版（整个文件夹一起发）"), "ok")
+                    if 图标:
+                        self.log("  图标：%s" % os.path.basename(图标), "ok")
+                    self.log("=" * 54, "ok")
                     self.set_status("EXE 完成", OK_C)
                 else:
                     self.log("⚠️ 命令成功了，但 EXE输出 里没找到 exe", "warn")
@@ -1510,6 +1631,12 @@ class PackerApp(tk.Tk):
 
     # =================== ④ 开始打包 ===================
     def on_build(self):
+        # 打包前自动体检（Android 目标）
+        if not self._preflight("android"):
+            self.log("已取消打包", "warn")
+            self.set_status("已取消", WARN_C)
+            return
+
         if not messagebox.askyesno(
                 "开始打包",
                 "将启动 buildozer 打包（后台运行）。\n\n"

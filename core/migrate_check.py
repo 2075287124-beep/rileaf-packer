@@ -107,6 +107,38 @@ SAFE_EXTRA = {
     "android": "python-for-android 提供的 Android 模块",
 }
 
+# ============================================================
+#  打 Windows EXE 时的清单（和 Android 完全不同！）
+# ============================================================
+#  打 EXE 时，tkinter / PyQt / pywin32 全都是好东西 —— 它们在 Windows 上跑得最好。
+#  真正不行的是「Android 专用」的那些模块，以及体积爆炸的深度学习框架。
+
+FATAL_EXE = {
+    "android": ("python-for-android 专用模块", "只在 Android 上有，桌面上不存在"),
+    "jnius": ("Java 桥", "只在 Android 上有"),
+    "pyjnius": ("Java 桥", "只在 Android 上有"),
+}
+
+WARN_EXE = {
+    "tkinter": ("桌面 GUI", "打 EXE 完全没问题（这是它的主场）"),
+    "PyQt5": ("桌面 GUI", "能用，但 PyInstaller 要补不少 --hidden-import"),
+    "PyQt6": ("桌面 GUI", "同上"),
+    "PySide2": ("桌面 GUI", "同上"),
+    "PySide6": ("桌面 GUI", "同上"),
+    "wx": ("桌面 GUI", "能打，但要加 --collect-data"),
+    "matplotlib": ("绘图", "要加 --collect-data=matplotlib，否则运行时报找不到数据"),
+    "pandas": ("数据分析", "体积会很大（100 MB+），启动也慢"),
+    "numpy": ("数值计算", "没问题，只是会让 exe 变大"),
+    "scipy": ("科学计算", "和 numpy 一样，体积大"),
+    "pygame": ("游戏库", "能打，但要确保资源文件路径用 resource_path"),
+    "torch": ("深度学习", "体积爆炸（2 GB+），几乎不可能打成单文件"),
+    "tensorflow": ("深度学习", "同上"),
+    "playwright": ("浏览器自动化", "依赖外部浏览器二进制，要额外打包"),
+    "selenium": ("浏览器自动化", "依赖外部驱动，要把 chromedriver 一起带上"),
+    "PIL": ("图像处理", "Pillow 打包很成熟，基本没问题"),
+    "Pillow": ("图像处理", "同上"),
+}
+
 # 标准库里比较「安全」的常用模块（扫到就忽略，免得报告太吵）
 STDLIB = {
     "os", "sys", "re", "json", "time", "math", "random", "datetime", "pathlib",
@@ -171,34 +203,53 @@ def scan_imports(project_dir, max_files=300):
     return found, file_count
 
 
-def check(project_dir):
+def check(project_dir, target="android"):
     """
-    体检。返回：
+    体检。target 决定查哪张表：
+
+        "android" —— 打 APK（tkinter / PyQt / pywin32 都是死路）
+        "exe"     —— 打 Windows EXE（这些反而是好东西）
+
+    返回：
         {
           "files": 扫描的 py 文件数,
           "fatal": [(模块, 说明, 建议, [文件...])],
           "warn":  [...],
           "ok":    [(模块, 说明)],
           "total": 第三方模块数,
+          "target": 目标平台,
         }
     """
     imports, file_count = scan_imports(project_dir)
 
+    打安卓 = (target != "exe")
     fatal, warn, ok = [], [], []
 
     for mod, files in sorted(imports.items()):
-        if mod in FATAL:
-            why, fix = FATAL[mod]
-            fatal.append((mod, why, fix, files))
-        elif mod in WARN:
-            why, note = WARN[mod]
-            warn.append((mod, why, note, files))
-        elif mod in SAFE_EXTRA:
+        if 打安卓:
+            if mod in FATAL:
+                why, fix = FATAL[mod]
+                fatal.append((mod, why, fix, files))
+                continue
+            if mod in WARN:
+                why, note = WARN[mod]
+                warn.append((mod, why, note, files))
+                continue
+        else:
+            if mod in FATAL_EXE:
+                why, fix = FATAL_EXE[mod]
+                fatal.append((mod, why, fix, files))
+                continue
+            if mod in WARN_EXE:
+                why, note = WARN_EXE[mod]
+                warn.append((mod, why, note, files))
+                continue
+
+        if mod in SAFE_EXTRA:
             ok.append((mod, SAFE_EXTRA[mod]))
         elif mod in STDLIB:
             continue
         else:
-            # 不认识的：默认当作「可能没问题」，但列出来让你自己判断
             ok.append((mod, "没在已知清单里，大概能装（自己确认一下）"))
 
     return {
@@ -207,13 +258,17 @@ def check(project_dir):
         "warn": warn,
         "ok": ok,
         "total": len(fatal) + len(warn) + len(ok),
+        "target": "android" if 打安卓 else "exe",
     }
 
 
 def format_report(report):
     """把体检结果变成一段人能看懂的文字"""
+    target = report.get("target", "android")
+    平台名 = "Android" if target == "android" else "Windows"
+
     lines = []
-    lines.append("=== 可迁移性体检 ===")
+    lines.append("=== 可迁移性体检（目标：%s）===" % 平台名)
     lines.append("扫描 %d 个 .py 文件，识别出 %d 个外部依赖"
                  % (report["files"], report["total"]))
     lines.append("")
@@ -223,7 +278,7 @@ def format_report(report):
     ok = report["ok"]
 
     if fatal:
-        lines.append("🔴 致命 %d 个 —— Android 上基本没戏，必须改" % len(fatal))
+        lines.append("🔴 致命 %d 个 —— %s 上基本没戏，必须改" % (len(fatal), 平台名))
         for mod, why, fix, files in fatal:
             lines.append("   %-18s %s" % (mod, why))
             lines.append("   %-18s → %s" % ("", fix))
@@ -235,7 +290,7 @@ def format_report(report):
         lines.append("")
 
     if warn:
-        lines.append("🟡 注意 %d 个 —— 能装，但要付出代价" % len(warn))
+        lines.append("🟡 注意 %d 个 —— 能用，但要付出代价" % len(warn))
         for mod, why, note, files in warn:
             lines.append("   %-18s %s" % (mod, why))
             lines.append("   %-18s ⚠ %s" % ("", note))
@@ -243,13 +298,12 @@ def format_report(report):
 
     if ok:
         lines.append("🟢 没问题 %d 个" % len(ok))
-        # 只列名字，别太吵
         names = [m for m, _ in ok]
         lines.append("   " + "、".join(names[:15]) + ("…" if len(names) > 15 else ""))
         lines.append("")
 
     if not fatal and not warn:
-        lines.append("结论：🎉 这个工程看起来可以放心迁 Android。")
+        lines.append("结论：🎉 这个工程看起来可以放心迁 %s。" % 平台名)
     elif fatal:
         lines.append("结论：先解决 🔴 那几个，否则打包大概率白费功夫。")
     else:
