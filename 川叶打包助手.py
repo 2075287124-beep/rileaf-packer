@@ -39,6 +39,7 @@ from tkinter import ttk, messagebox, filedialog
 # 本地核心模块（core/ 目录）
 from core.ai_client import AIClient, AIError, COMMON_BASES
 from core import migrate_check
+from core import history as 打包记录
 
 try:                        # wintypes 只有 Windows 上才有
     from ctypes import wintypes
@@ -488,6 +489,9 @@ class PackerApp(tk.Tk):
         self.ai = AIClient.load()
         self.ai_busy = False
 
+        # 最近一次打包产物所在目录 ——「打开输出目录」优先用它
+        self._last_out_dir = None
+
         # 当前工程 —— 可以随时切换（默认还是川叶视频模块）
         self.project_dir = HOST_BUILD_DIR
         self.apk_out = os.path.join(self.project_dir, "APK输出")
@@ -597,6 +601,12 @@ class PackerApp(tk.Tk):
         self.b_apk = self._btn(btns, "取回 APK", self.on_fetch_apk, ACCENT)
         self.b_open = self._btn(btns, "打开输出目录", self.on_open_out, "#cba6f7")
         self.b_exe = self._btn(btns, "⑤ 打 Windows EXE", self.on_build_exe, "#89dceb")
+
+        # 第二行：打包记录
+        btns2 = tk.Frame(self, bg=BG)
+        btns2.pack(fill="x", padx=14, pady=(0, 4))
+        self.b_hist = self._btn(btns2, "📜 打包记录", self.on_show_history, "#a6e3a1")
+        self.b_req = self._btn(btns2, "📦 装依赖", self.on_install_deps, "#f9e2af")
 
         # ---- 日志区 ----
         # ---------------- AI 助手 ----------------
@@ -1280,6 +1290,27 @@ class PackerApp(tk.Tk):
                     if 图标:
                         self.log("  图标：%s" % os.path.basename(图标), "ok")
                     self.log("=" * 54, "ok")
+                    self.log("  💡 点「打开输出目录」可以直接跳到这个文件夹", "ok")
+
+                    # 记住这次产物的目录，方便「打开输出目录」
+                    self._last_out_dir = os.path.dirname(full)
+
+                    # 记一笔打包历史
+                    try:
+                        import time as _time
+                        self._add_history({
+                            "kind": "EXE",
+                            "project": proj,
+                            "ok": True,
+                            "mode": "单文件" if 单文件 else "目录版",
+                            "output": full,
+                            "size_mb": round(os.path.getsize(full) / (1024 * 1024), 2),
+                            "icon": os.path.basename(图标) if 图标 else "",
+                            "entry": os.path.basename(entry),
+                        })
+                    except Exception:
+                        pass
+
                     self.set_status("EXE 完成", OK_C)
                 else:
                     self.log("⚠️ 命令成功了，但 EXE输出 里没找到 exe", "warn")
@@ -1318,6 +1349,180 @@ class PackerApp(tk.Tk):
             except Exception as e:
                 self.log("❌ 安装出错：%s" % e, "err")
                 self.set_status("安装失败", BAD_C)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------------- 打包记录 ----------------
+    def _add_history(self, entry):
+        """记一笔打包历史（出什么问题都不影响打包本身）"""
+        try:
+            打包记录.add(entry)
+        except Exception:
+            pass
+
+    def on_show_history(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("📜 打包记录")
+        dlg.configure(bg=BG)
+        dlg.geometry("820x500")
+        dlg.transient(self)
+
+        tk.Label(dlg, text=打包记录.stats(), bg=BG, fg="#a6adc8",
+                 font=("Microsoft YaHei", 10)).pack(pady=(10, 4))
+
+        框 = tk.Frame(dlg, bg=BG)
+        框.pack(fill="both", expand=True, padx=12, pady=6)
+
+        lb = tk.Listbox(框, bg="#181825", fg=FG, bd=0,
+                        font=("Consolas", 9), selectbackground="#45475a",
+                        activestyle="none")
+        sb = tk.Scrollbar(框, command=lb.yview)
+        lb.configure(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        entries = 打包记录.load()
+        if entries:
+            for e in entries:
+                try:
+                    lb.insert("end", 打包记录.summarize(e))
+                except Exception:
+                    lb.insert("end", str(e)[:120])
+        else:
+            lb.insert("end", "（还没有打包记录）")
+
+        def 双击(event=None):
+            sel = lb.curselection()
+            if not sel or not entries:
+                return
+            e = entries[sel[0]]
+            路径 = e.get("output")
+            if not 路径:
+                messagebox.showinfo("没有产物", "这条记录里没有产物路径（可能是失败的）")
+                return
+            目录 = 路径 if os.path.isdir(路径) else os.path.dirname(路径)
+            try:
+                os.startfile(目录)
+            except Exception as ex:
+                messagebox.showerror("打不开", str(ex))
+
+        lb.bind("<Double-Button-1>", 双击)
+
+        row = tk.Frame(dlg, bg=BG)
+        row.pack(fill="x", padx=12, pady=(4, 10))
+        tk.Label(row, text="双击一条 → 打开它所在的文件夹",
+                 bg=BG, fg="#6c7086",
+                 font=("Microsoft YaHei", 8)).pack(side="left", padx=(0, 16))
+
+        def 清空():
+            if messagebox.askyesno("确认", "清空所有打包记录？（只删记录，不删文件）"):
+                打包记录.clear()
+                dlg.destroy()
+                self.on_show_history()
+
+        self._btn(row, "清空记录", 清空, "#f38ba8")
+        self._btn(row, "关闭", dlg.destroy, "#a6adc8")
+
+    # ---------------- 装依赖 ----------------
+    def on_install_deps(self):
+        proj = self.project_dir
+        if not proj or not os.path.isdir(proj):
+            messagebox.showwarning("没有工程", "先选一个工程")
+            return
+        if self.busy:
+            messagebox.showinfo("忙", "有任务在跑，等它结束")
+            return
+
+        req = os.path.join(proj, "requirements.txt")
+
+        # 优先用 requirements.txt
+        if os.path.exists(req):
+            try:
+                with open(req, "r", encoding="utf-8", errors="replace") as f:
+                    行们 = [l.strip() for l in f
+                            if l.strip() and not l.strip().startswith("#")]
+            except Exception as e:
+                messagebox.showerror("读不了 requirements.txt", str(e))
+                return
+
+            if not 行们:
+                messagebox.showinfo("空的", "requirements.txt 里没有内容")
+                return
+
+            列表 = "\n".join("  " + l for l in 行们[:20])
+            更多 = "" if len(行们) <= 20 else "\n  …（还有 %d 项）" % (len(行们) - 20)
+            if not messagebox.askyesno(
+                    "装依赖",
+                    "找到 requirements.txt，共 %d 项：\n\n%s%s\n\n"
+                    "要用 pip 装上吗？" % (len(行们), 列表, 更多)):
+                return
+
+            self._pip_install(["-r", req], "requirements.txt")
+            return
+
+        # 没有 requirements.txt：从 import 推断
+        try:
+            imports, _ = migrate_check.scan_imports(proj)
+        except Exception:
+            imports = {}
+
+        第三方 = sorted(m for m in imports if m not in migrate_check.STDLIB)
+
+        if not 第三方:
+            messagebox.showinfo("没有依赖",
+                                "这个工程看起来只用标准库，不用装任何东西。")
+            return
+
+        列表 = "\n".join("  " + m for m in 第三方[:20])
+        更多 = "" if len(第三方) <= 20 else "\n  …（还有 %d 个）" % (len(第三方) - 20)
+        if not messagebox.askyesno(
+                "装依赖",
+                "没有 requirements.txt。\n\n"
+                "从 import 扫出 %d 个第三方包：\n\n%s%s\n\n"
+                "要逐个 pip install 吗？（已装过的会自动跳过）"
+                % (len(第三方), 列表, 更多)):
+            return
+
+        self._pip_install(list(第三方), None)
+
+    def _pip_install(self, 目标, 描述):
+        """后台跑 pip install。目标：包名列表，或者 ["-r", 路径]"""
+        命令行 = [sys.executable, "-m", "pip", "install"]
+        if 描述:
+            命令行 += list(目标)          # ["-r", req_path]
+        else:
+            命令行 += list(目标)
+
+        self.log("")
+        self.log("📦 开始装依赖：%s" % (描述 or " ".join(目标)), "ok")
+        self.set_status("装依赖中…", WARN_C)
+
+        def worker():
+            code = -1
+            try:
+                flags = 0x08000000 if os.name == "nt" else 0
+                proc = subprocess.Popen(
+                    命令行,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=flags,
+                )
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line:
+                        self.log("  " + line)
+                proc.wait()
+                code = proc.returncode
+            except Exception as e:
+                self.log("❌ 装依赖出错：%s" % e, "err")
+            finally:
+                if code == 0:
+                    self.log("✅ 依赖装好了", "ok")
+                    self.set_status("依赖就绪", OK_C)
+                elif code > 0:
+                    self.log("❌ 有些包装不上（pip 退出码 %s）" % code, "err")
+                    self.log("   常见的：包名写错 / 没有预编译 wheel / 需要 C 编译器", "warn")
+                    self.set_status("依赖安装失败", BAD_C)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1716,9 +1921,24 @@ class PackerApp(tk.Tk):
             if has_apk:
                 self.log("")
                 self.log("🎉 打包成功！发现 APK：", "ok")
+                第一个 = ""
                 for a in (apk_out or "").splitlines():
-                    self.log("   " + a.strip(), "ok")
+                    a = a.strip()
+                    if a:
+                        self.log("   " + a, "ok")
+                        if not 第一个:
+                            第一个 = a
                 self.log("   点「取回 APK」复制到工作区", "ok")
+
+                # 记一笔历史
+                self._add_history({
+                    "kind": "APK",
+                    "project": self.project_dir,
+                    "ok": True,
+                    "mode": "buildozer debug",
+                    "output": 第一个,
+                })
+
                 self.after(0, self._fetch_apk_silent)
                 break
 
@@ -1726,6 +1946,14 @@ class PackerApp(tk.Tk):
                 self.log("")
                 self.log("❌ buildozer 已退出，但没有生成 APK", "err")
                 self.log("   请把上面的错误日志发给小鲸分析", "warn")
+
+                self._add_history({
+                    "kind": "APK",
+                    "project": self.project_dir,
+                    "ok": False,
+                    "mode": "buildozer debug",
+                    "note": "buildozer 退出但没生成 APK",
+                })
                 break
 
         self.log("")
@@ -1773,12 +2001,24 @@ class PackerApp(tk.Tk):
         self.log(f"   输出目录: {self.apk_out}", "ok")
         self.log("")
 
+        # 记住 APK 输出目录，方便「打开输出目录」直接跳过去
+        self._last_out_dir = self.apk_out
+
     def on_open_out(self):
-        os.makedirs(self.apk_out, exist_ok=True)
+        # 优先打开「最近一次打包产物」所在的目录（EXE 和 APK 输出位置不一样）
+        目标 = getattr(self, "_last_out_dir", None)
+        if not 目标 or not os.path.isdir(目标):
+            目标 = self.apk_out
+
         try:
-            os.startfile(self.apk_out)      # Windows
-        except Exception:                   # noqa: BLE001
-            self.log(f"请手动打开: {self.apk_out}")
+            os.makedirs(目标, exist_ok=True)
+        except Exception:
+            pass
+
+        try:
+            os.startfile(目标)      # Windows
+        except Exception:           # noqa: BLE001
+            self.log(f"请手动打开: {目标}")
 
 
 # ---------------------------------------------------------------------------

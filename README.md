@@ -96,7 +96,16 @@ wsl -d Ubuntu -e bash "/mnt/d/<你的路径>/_wsl_env_all.sh" --check
 | ④ 开始打包 | 后台跑 buildozer，日志实时显示 + 自动抓错误高亮 |
 | 停止 | 终止构建 |
 | 取回 APK | 从 WSL 复制 APK 回 Windows |
-| 打开输出目录 | 打开 `<工程>\APK输出\` |
+| 打开输出目录 | 打开**最近一次产物**所在的文件夹（APK / EXE 都对） |
+| **⑤ 打 Windows EXE** | PyInstaller 打包，不需要 WSL |
+| **📜 打包记录** | 历史列表，双击一条跳到它所在的文件夹 |
+| **📦 装依赖** | 从 requirements.txt 或 import 推断，一键 pip install |
+
+第二行按钮：
+
+```
+🩺 可迁移性体检    🔍 诊断打包错误    📝 AI 写 spec    🧠 解释工程    ⚙️ API
+```
 
 ---
 
@@ -171,6 +180,48 @@ wsl -d Ubuntu -e bash "/mnt/d/<你的路径>/_wsl_env_all.sh" --check
 └── main\                 ← 目录版
     └── main.exe
 ```
+
+打完之后点「**打开输出目录**」就跳到产物所在的文件夹（会记住是哪个）。
+
+---
+
+## 📜 打包记录
+
+每次打包（成功或失败）都会自动记一条，存在 `~/.chuanye-packer/history.json`。
+
+点「**📜 打包记录**」看历史列表：
+
+```
+✅ 2026-11-28 15:47  EXE  main.exe   （单文件 / 12.3 MB）
+❌ 2026-11-28 15:40  APK  buildozer 退出但没生成 APK
+```
+
+- **双击一条** → 直接跳到它所在的文件夹
+- 记**失败**比记成功更有用：成功了你不需要查，失败了才想回忆「上次是怎么错的」
+- 最多保留 200 条
+
+---
+
+## 📦 装依赖
+
+新手最容易卡在「`ModuleNotFoundError`」上。点「**📦 装依赖**」：
+
+**有 `requirements.txt`** → 直接 `pip install -r`
+
+**没有** → 从代码里的 `import` 扫出第三方包（自动剔除标准库），列给你确认后逐个装
+
+```
+从 import 扫出 4 个第三方包：
+
+  requests
+  pillow
+  kivy
+  numpy
+
+要逐个 pip install 吗？
+```
+
+整个过程在后台跑，日志实时显示，**不会卡住界面**。
 
 ---
 
